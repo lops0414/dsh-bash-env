@@ -82,17 +82,18 @@ D:\contribute\dsh-bash-env
 - 已安装 [Git for Windows](https://gitforwindows.org/)；
 - DSH `>= 0.2.2-rc.1`。
 
-### bash.exe 探测顺序
+### bash.exe 探测顺序（没有硬编码任何机器路径）
 
 1. 环境变量 `DSH_GIT_BASH`；
-2. `%ProgramFiles%\Git\bin\bash.exe`；
-3. `%ProgramFiles(x86)%\Git\bin\bash.exe`；
-4. `%LOCALAPPDATA%\Programs\Git\bin\bash.exe`；
-5. PATH 中有 `git.exe` 的目录 → 上一级 `bin\bash.exe`；
-6. PATH 中直接包含的 `bash.exe`（跳过 `WindowsApps`、`System32`、`SysWOW64` 的 WSL 别名）。
+2. 注册表 `HKLM\SOFTWARE\GitForWindows`、`HKLM\SOFTWARE\WOW6432Node\GitForWindows`、`HKCU\SOFTWARE\GitForWindows` 的 `InstallPath`；
+3. `git --exec-path` 反推安装根，再逐级向上找 `bin\bash.exe` / `usr\bin\bash.exe`；
+4. `%ProgramFiles%` / `%ProgramW6432%` / `%ProgramFiles(x86)%` 下的 `Git\bin\bash.exe`、`Git\usr\bin\bash.exe`；
+5. `%LOCALAPPDATA%\Programs\Git\...`、Scoop（`%USERPROFILE%\scoop\apps\git\current\...`）、Chocolatey；
+6. PATH 中 `git.exe` 所在目录的上一级 `bin\bash.exe` / `usr\bin\bash.exe`；
+7. PATH 中直接包含的 `bash.exe`，但必须通过 `bash --version` 的 `MSYS` / `MINGW` 校验，避免 `C:\Windows\System32\bash.exe`（WSL）被误认。
 
-第 5 步排在第 6 步前面，否则 `C:\Windows\System32\bash.exe`（WSL 启动器）会抢先，
-`uname -s` 会错误地输出 `Linux`。
+第 6 步排在第 7 步前面，否则 WSL 启动器会抢先，`uname -s` 会错误地输出 `Linux`。
+自定义安装位置且不在注册表/PATH 时，设置 `DSH_GIT_BASH` 即可。
 
 ---
 
