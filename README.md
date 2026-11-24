@@ -52,7 +52,7 @@ DeepSeek Harness 的 Windows 终端插件：在输入框「完全权限」右侧
 | **对所有 Agent 生效（全局替换）** | 开启后所有现存和新建 Agent 都使用 Git Bash；依赖 PowerShell 的 Agent/子代理会异常。设置页会直接显示警告。 |
 | **修复 PowerShell 5.1 文件读取编码** | 默认开启；在原生 `pwsh` 命令前设置 `Get-Content` / `Select-String` / `Import-Csv` 默认 UTF-8，避免 5.1 把 UTF-8 中文文件读成乱码。 |
 | **Git Bash 路径** | 留空自动探测；自定义时填 `bash.exe` 绝对路径，可点「重新检测」验证。 |
-| **命令超时（毫秒）** | 1000–600000，默认 120000；单次工具调用仍可覆盖。 |
+| **命令超时（毫秒）** | 1000–600000，默认 120000；只作用于前台调用，后台任务不受此超时限制。 |
 
 保存后立即应用到现有 Agent；路径或超时变化会重建现有 bash 执行器。
 
@@ -69,6 +69,25 @@ DeepSeek Harness 的 Windows 终端插件：在输入框「完全权限」右侧
 ```
 
 状态保存在 `$DSH_HOME/dsh-bash-env/state.json`，重启后按会话恢复。
+
+### 后台任务
+
+自定义 `bash` 工具支持 `run_in_background: true`，和官方 bash 工具使用同一套 jobs：
+
+```text
+bash(command, run_in_background=true)
+  → background job started: bash-xxxxxxxxxxxxxxxx
+    [status: running]
+
+job_output(job_id, wait=true)   # 收集输出
+job_list()                      # 列出所有后台任务
+job_kill(job_id)                # 取消
+```
+
+- 后台任务**不应用前台 timeout**；执行器内部用 24 小时作为安全上限。
+- 任务完成会收到 in-session 通知，不需要轮询。
+- 依赖组合里的 `ctx.jobs` 与 `job_output` / `job_list` / `job_kill` 工具；当前 desktop profile 已加载。
+- 输出走同一套 UTF-8 处理，后台中文同样正常。
 
 ---
 
@@ -183,7 +202,7 @@ $PSDefaultParameterValues['Import-Csv:Encoding']='utf8';
 
 ## 五、已知限制
 
-- **没有 `run_in_background`**：这个自定义 `bash` 工具是前台执行。需要后台任务时用其它终端/Job 工具。
+- **后台任务走 `ctx.jobs`**：需要组合里有 `ctx.jobs` 与 `job_output` / `job_list` / `job_kill`；缺少时 `run_in_background` 会明确报错。
 - **必须完全访问**：`read-only` / `workspace-write` 下 Cygwin 无法启动；工具会直接报错并提示切换权限，不会悄悄退回无限制执行。
 - **不是沙箱**：完全访问下命令以 Harness 进程权限运行；插件不提供额外的文件隔离。
 - **全局替换是进程内全局**：在设置页开启后对所有 Agent 生效，包括子 Agent；设置页会显示警告。
@@ -231,6 +250,7 @@ node --check client.js
 - `cygpath` 可用，`pwd` 默认为会话工作目录 `D:\contribute\dsh-bash-env`
 - 非零退出码与 stderr 渲染正确：`[stderr] ... [exit code: 3]`
 - `workdir` 相对路径正确解析
+- 后台任务：`run_in_background: true` 返回 `bash-...` job id；`job_list` 显示 completed；完成通知包含 `bg-done` 与中文；`job_kill` 后 `job_output` 显示 killed
 - 托管环境变量可用：`DSH_SESSION_ID` / `DSH_HOME` / `DSH_PROFILE` / `DSH_SHELL`
 - 本插件 `bash` 工具内：`powershell.exe` / `cmd.exe` / `python` 的中文输出均为 UTF-8
 - 原生 `pwsh` 工具：`Write-Output '中文来自原生 pwsh 工具'` 正常，`[Console]::OutputEncoding` 与 `$OutputEncoding` 均为 `utf-8`
