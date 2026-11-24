@@ -42,7 +42,7 @@ function emptyState() {
 
 function loadState() {
   try {
-    const raw = JSON.parse(readFileSync(stateFile(), 'utf8'))
+    const raw = JSON.parse(readFileSync(stateFile(), 'utf8').replace(/^\uFEFF/, ''))
     const state = emptyState()
     state.global = raw?.global === true
     if (raw?.sessions !== null && typeof raw?.sessions === 'object') {
