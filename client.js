@@ -134,7 +134,10 @@ window.__ModuleLoader__.load({
       const onChange = async (event) => {
         const next = event.target.value
         if (next === 'global') {
-          if (!window.confirm(t('confirm.global'))) return
+          if (!window.confirm(t('confirm.global'))) {
+            event.target.value = value
+            return
+          }
           await run('global')
           return
         }
