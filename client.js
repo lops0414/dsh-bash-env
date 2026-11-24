@@ -18,7 +18,7 @@ window.__ModuleLoader__.load({
       'select.aria': '选择当前会话的终端',
       'select.title': '终端：PowerShell 或 Git Bash',
       'mode.pwsh': 'PowerShell',
-      'mode.bashSession': 'Git Bash（本会话）',
+      'mode.bashSession': 'Git Bash',
       'mode.bashGlobal': 'Git Bash（全局）',
       'confirm.title': '确认全局替换？',
       'confirm.global':
@@ -27,12 +27,34 @@ window.__ModuleLoader__.load({
       'confirm.ok': '确认全局替换',
       'error.prefix': '终端切换失败',
       'menu.label': '终端选项',
+      'settings.nav': 'Git Bash 终端',
+      'settings.title': 'Git Bash 终端',
+      'settings.intro': '配置新会话的默认终端、全局替换、Git Bash 路径和命令超时。',
+      'settings.defaultMode': '新会话默认终端',
+      'settings.defaultMode.desc': '没有单独切换过的会话使用这个终端。',
+      'settings.global': '对所有 Agent 生效（全局替换）',
+      'settings.global.desc': '开启后所有 Agent 都使用 Git Bash，pwsh 被隐藏。依赖 PowerShell 的 Agent/子代理会异常。',
+      'settings.bashPath': 'Git Bash 路径',
+      'settings.bashPath.desc': '留空自动探测；自定义时填写 bash.exe 的绝对路径。',
+      'settings.bashPath.placeholder': '留空自动探测',
+      'settings.detect': '重新检测',
+      'settings.detected': '当前检测到',
+      'settings.detectFailed': '检测失败',
+      'settings.timeout': '命令超时（毫秒）',
+      'settings.timeout.desc': '范围 1000–600000；单次调用仍可覆盖。',
+      'settings.save': '保存',
+      'settings.saving': '保存中…',
+      'settings.saved': '已保存',
+      'settings.failed': '保存失败',
+      'settings.loading': '加载中…',
+      'settings.loadFailed': '无法读取设置',
+      'settings.globalWarning': '全局替换已开启：所有 Agent 都使用 Git Bash。',
     }
     const en = {
       'select.aria': 'Choose the terminal for this session',
       'select.title': 'Terminal: PowerShell or Git Bash',
       'mode.pwsh': 'PowerShell',
-      'mode.bashSession': 'Git Bash (this session)',
+      'mode.bashSession': 'Git Bash',
       'mode.bashGlobal': 'Git Bash (global)',
       'confirm.title': 'Enable global replacement?',
       'confirm.global':
@@ -41,11 +63,33 @@ window.__ModuleLoader__.load({
       'confirm.ok': 'Enable global replacement',
       'error.prefix': 'Terminal switch failed',
       'menu.label': 'Terminal options',
+      'settings.nav': 'Git Bash terminal',
+      'settings.title': 'Git Bash terminal',
+      'settings.intro': 'Configure the default terminal for new sessions, global replacement, the Git Bash path, and the command timeout.',
+      'settings.defaultMode': 'Default terminal for new sessions',
+      'settings.defaultMode.desc': 'Sessions that were not switched individually use this terminal.',
+      'settings.global': 'Apply to every agent (global replacement)',
+      'settings.global.desc': 'Every agent uses Git Bash and pwsh is hidden. Agents or subagents that depend on PowerShell may fail.',
+      'settings.bashPath': 'Git Bash path',
+      'settings.bashPath.desc': 'Leave empty to auto-detect, or enter the absolute path to bash.exe.',
+      'settings.bashPath.placeholder': 'Auto-detect',
+      'settings.detect': 'Detect again',
+      'settings.detected': 'Detected',
+      'settings.detectFailed': 'Detection failed',
+      'settings.timeout': 'Command timeout (ms)',
+      'settings.timeout.desc': 'Range 1000–600000; a single call may still override it.',
+      'settings.save': 'Save',
+      'settings.saving': 'Saving…',
+      'settings.saved': 'Saved',
+      'settings.failed': 'Save failed',
+      'settings.loading': 'Loading…',
+      'settings.loadFailed': 'Unable to read settings',
+      'settings.globalWarning': 'Global replacement is on: every agent uses Git Bash.',
     }
 
     const CSS = [
       '.dbe{position:relative;display:inline-flex;align-items:center;min-width:0}',
-      '.dbe-trigger{display:inline-flex;align-items:center;gap:4px;height:28px;max-width:220px;min-width:0;padding:0 4px 0 8px;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:13px;font-weight:500;line-height:20px;cursor:pointer}',
+      '.dbe-trigger{display:inline-flex;align-items:center;gap:4px;height:28px;max-width:220px;min-width:0;padding:0 4px 0 8px;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:13px;font-weight:400;line-height:20px;cursor:pointer}',
       '@media (hover:hover){.dbe-trigger:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}}',
       '.dbe-trigger:focus-visible{box-shadow:0 0 0 2px var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline:none}',
       '.dbe-trigger:disabled{color:var(--dsw-alias-label-dimmed);cursor:default}',
@@ -71,6 +115,36 @@ window.__ModuleLoader__.load({
       '.dbe-btn:focus-visible{outline:var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}',
       '.dbe-btn-danger{border-color:transparent;background:var(--dsw-alias-state-error-primary,#d93a3f);color:#fff}',
       '@media (hover:hover){.dbe-btn-danger:hover{filter:brightness(.94);background:var(--dsw-alias-state-error-primary,#d93a3f)}}',
+      '.dbs-page{width:100%;max-width:760px;box-sizing:border-box;padding:8px 16px 24px;display:flex;flex-direction:column}',
+      '.dbs-header{display:flex;flex-direction:column;gap:4px;padding:8px 0 16px}',
+      '.dbs-title{margin:0;font-size:16px;font-weight:600;line-height:24px;color:var(--dsw-alias-label-primary)}',
+      '.dbs-intro{margin:0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}',
+      '.dbs-row{display:flex;align-items:flex-start;gap:24px;padding:16px 0;border-bottom:.5px solid var(--dsw-alias-border-l2)}',
+      '.dbs-row:last-of-type{border-bottom:none}',
+      '.dbs-row-text{flex:1;min-width:0}',
+      '.dbs-row-title{font-size:14px;line-height:22px;color:var(--dsw-alias-label-primary)}',
+      '.dbs-row-desc{margin-top:2px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}',
+      '.dbs-control{flex:none;display:flex;align-items:center;gap:8px;min-width:0}',
+      '.dbs-select,.dbs-input{height:32px;box-sizing:border-box;border:none;border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-module-platform);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;line-height:20px;padding:0 12px}',
+      '.dbs-select{min-width:150px}',
+      '.dbs-input{width:300px;max-width:100%}',
+      '.dbs-number{width:150px}',
+      '.dbs-switch{position:relative;width:40px;height:22px;padding:0;border:none;border-radius:11px;background:var(--dsw-alias-border-l2);cursor:pointer;transition:background .15s}',
+      '.dbs-switch[data-on="true"]{background:var(--dsw-alias-state-business-primary)}',
+      '.dbs-switch:focus-visible{box-shadow:0 0 0 2px var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline:none}',
+      '.dbs-knob{position:absolute;top:3px;left:3px;width:16px;height:16px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.2);transition:transform .15s}',
+      '.dbs-switch[data-on="true"] .dbs-knob{transform:translateX(18px)}',
+      '.dbs-warning{margin-top:6px;font-size:12px;line-height:18px;color:var(--dsw-alias-state-error-primary,#d93a3f)}',
+      '.dbs-hint{margin-top:4px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}',
+      '.dbs-code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;word-break:break-all}',
+      '.dbs-actions{display:flex;align-items:center;gap:10px;padding-top:18px}',
+      '.dbs-primary{height:32px;padding:0 16px;border:none;border-radius:var(--dsw-radius-md);background:var(--dsw-alias-state-business-primary);color:#fff;font:inherit;font-size:13px;font-weight:500;cursor:pointer}',
+      '.dbs-primary:disabled{opacity:.6;cursor:default}',
+      '.dbs-secondary{height:32px;padding:0 12px;border:.5px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-md);background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;cursor:pointer}',
+      '.dbs-secondary:focus-visible,.dbs-primary:focus-visible{outline:var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}',
+      '.dbs-status{font-size:12px;line-height:18px}',
+      '.dbs-status[data-kind="ok"]{color:var(--dsw-alias-state-success-primary,#2da44e)}',
+      '.dbs-status[data-kind="error"]{color:var(--dsw-alias-state-error-primary,#d93a3f)}',
     ].join('')
 
     function ensureStyle() {
@@ -137,8 +211,9 @@ window.__ModuleLoader__.load({
     const TerminalGlyph = () =>
       svg(
         {},
-        h('path', { d: 'M4.2 5.4 7.4 8l-3.2 2.6' }),
-        h('path', { d: 'M9 10.4h3.2' }),
+        h('rect', { x: 2, y: 2.5, width: 12, height: 11, rx: 2 }),
+        h('path', { d: 'M4.8 6.2 6.6 8l-1.8 1.8' }),
+        h('path', { d: 'M8.4 10h2.8' }),
       )
 
     const PowerShellGlyph = () =>
@@ -162,7 +237,6 @@ window.__ModuleLoader__.load({
     const OPTIONS = [
       { key: 'pwsh', label: 'mode.pwsh', icon: PowerShellGlyph },
       { key: 'bash', label: 'mode.bashSession', icon: TerminalGlyph },
-      { key: 'global', label: 'mode.bashGlobal', icon: GlobeGlyph },
     ]
 
     function Floating({ children }) {
@@ -172,11 +246,9 @@ window.__ModuleLoader__.load({
 
     function TerminalSelect({ t, terminal }) {
       const [mode, setMode] = React.useState(null)
-      const [scope, setScope] = React.useState('default')
       const [busy, setBusy] = React.useState(false)
       const [error, setError] = React.useState('')
       const [open, setOpen] = React.useState(false)
-      const [confirming, setConfirming] = React.useState(false)
       const [position, setPosition] = React.useState({ left: 0, bottom: 0 })
       const triggerRef = React.useRef(null)
       const menuRef = React.useRef(null)
@@ -195,7 +267,6 @@ window.__ModuleLoader__.load({
             const parsed = parseStatus(result.text)
             if (parsed !== null) {
               setMode(parsed.mode)
-              setScope(parsed.scope)
             }
           })
           .catch((failure) => {
@@ -250,7 +321,7 @@ window.__ModuleLoader__.load({
 
       // 点击外部关闭；Escape 关闭菜单/确认框。
       React.useEffect(() => {
-        if (!open && !confirming) return undefined
+        if (!open) return undefined
         const onPointerDown = (event) => {
           const target = event.target
           if (menuRef.current?.contains(target)) return
@@ -260,7 +331,6 @@ window.__ModuleLoader__.load({
         const onKeyDown = (event) => {
           if (event.key !== 'Escape') return
           setOpen(false)
-          setConfirming(false)
           triggerRef.current?.focus()
         }
         document.addEventListener('mousedown', onPointerDown)
@@ -269,7 +339,7 @@ window.__ModuleLoader__.load({
           document.removeEventListener('mousedown', onPointerDown)
           document.removeEventListener('keydown', onKeyDown)
         }
-      }, [open, confirming])
+      }, [open])
 
       React.useEffect(() => {
         if (open) menuRef.current?.querySelector('button')?.focus()
@@ -287,7 +357,6 @@ window.__ModuleLoader__.load({
           const parsed = parseStatus(result.text)
           if (parsed !== null) {
             setMode(parsed.mode)
-            setScope(parsed.scope)
           }
         } catch (failure) {
           setError(String(failure))
@@ -296,23 +365,14 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const value = mode === 'bash' ? (scope === 'global' ? 'global' : 'bash') : 'pwsh'
+      const value = mode === 'bash' ? 'bash' : 'pwsh'
       const current = OPTIONS.find((option) => option.key === value) ?? OPTIONS[0]
       const label = t(current.label)
 
       const choose = (key) => {
         setOpen(false)
         if (key === value) return
-        if (key === 'global') {
-          setConfirming(true)
-          return
-        }
         void run(key)
-      }
-
-      const confirmGlobal = () => {
-        setConfirming(false)
-        void run('global')
       }
 
       return h(
@@ -363,42 +423,209 @@ window.__ModuleLoader__.load({
               ),
             ))
           : null,
-        confirming
-          ? h(Floating, null, h(
-              'div',
-              {
-                className: 'dbe-overlay',
-                onMouseDown: (event) => {
-                  if (event.target === event.currentTarget) setConfirming(false)
-                },
-              },
-              h(
-                'div',
-                { className: 'dbe-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'dbe-confirm-title' },
-                h('div', { className: 'dbe-dialog-title', id: 'dbe-confirm-title' }, t('confirm.title')),
-                h('p', { className: 'dbe-dialog-text' }, t('confirm.global')),
-                h(
-                  'div',
-                  { className: 'dbe-actions' },
-                  h(
-                    'button',
-                    {
-                      type: 'button',
-                      className: 'dbe-btn',
-                      onClick: () => {
-                        setConfirming(false)
-                        triggerRef.current?.focus()
-                      },
-                    },
-                    t('confirm.cancel'),
-                  ),
-                  h('button', { type: 'button', className: 'dbe-btn dbe-btn-danger', onClick: confirmGlobal }, t('confirm.ok')),
-                ),
-              ),
-            ))
-          : null,
       )
     }
+
+    function SettingsPage({ t }) {
+      const [loading, setLoading] = React.useState(true)
+      const [loadError, setLoadError] = React.useState('')
+      const [settings, setSettings] = React.useState(null)
+      const [detected, setDetected] = React.useState(null)
+      const [detectBusy, setDetectBusy] = React.useState(false)
+      const [saving, setSaving] = React.useState(false)
+      const [status, setStatus] = React.useState(null)
+
+      React.useEffect(() => {
+        let alive = true
+        fetch('/plugins/dsh-bash-env/settings', { headers: { accept: 'application/json' } })
+          .then(async (response) => {
+            const data = await response.json().catch(() => null)
+            if (!response.ok || data?.ok === false) throw new Error(data?.error ?? `HTTP ${response.status}`)
+            if (!alive) return
+            setSettings(data.settings)
+            setDetected(data.detected)
+          })
+          .catch((failure) => {
+            if (alive) setLoadError(String(failure.message ?? failure))
+          })
+          .finally(() => {
+            if (alive) setLoading(false)
+          })
+        return () => {
+          alive = false
+        }
+      }, [])
+
+      const update = (patch) => {
+        setSettings((current) => (current === null ? current : { ...current, ...patch }))
+      }
+
+      const detect = async () => {
+        setDetectBusy(true)
+        try {
+          const query = settings?.bashPath ? `?path=${encodeURIComponent(settings.bashPath)}` : ''
+          const response = await fetch(`/plugins/dsh-bash-env/detect${query}`, {
+            headers: { accept: 'application/json' },
+          })
+          const data = await response.json().catch(() => null)
+          if (!response.ok || data?.ok === false) {
+            setDetected({ ok: false, error: data?.error ?? `HTTP ${response.status}` })
+          } else {
+            setDetected(data)
+          }
+        } catch (failure) {
+          setDetected({ ok: false, error: String(failure.message ?? failure) })
+        } finally {
+          setDetectBusy(false)
+        }
+      }
+
+      const save = async () => {
+        if (settings === null) return
+        setSaving(true)
+        setStatus(null)
+        try {
+          const response = await fetch('/plugins/dsh-bash-env/settings', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            body: JSON.stringify(settings),
+          })
+          const data = await response.json().catch(() => null)
+          if (!response.ok || data?.ok === false) throw new Error(data?.error ?? `HTTP ${response.status}`)
+          setSettings(data.settings)
+          setDetected(data.detected)
+          setStatus({ kind: 'ok', text: t('settings.saved') })
+        } catch (failure) {
+          setStatus({ kind: 'error', text: `${t('settings.failed')}: ${failure.message ?? failure}` })
+        } finally {
+          setSaving(false)
+        }
+      }
+
+      if (loading) {
+        return h('section', { className: 'dbs-page' }, h('p', { className: 'dbs-intro' }, t('settings.loading')))
+      }
+      if (loadError !== '') {
+        return h(
+          'section',
+          { className: 'dbs-page' },
+          h('p', { className: 'dbs-warning' }, `${t('settings.loadFailed')}: ${loadError}`),
+        )
+      }
+      if (settings === null) return null
+
+      const row = (title, description, control, extra) =>
+        h(
+          'div',
+          { className: 'dbs-row' },
+          h(
+            'div',
+            { className: 'dbs-row-text' },
+            h('div', { className: 'dbs-row-title' }, title),
+            description === undefined ? null : h('div', { className: 'dbs-row-desc' }, description),
+            extra ?? null,
+          ),
+          h('div', { className: 'dbs-control' }, control),
+        )
+
+      return h(
+        'section',
+        { className: 'dbs-page' },
+        h(
+          'header',
+          { className: 'dbs-header' },
+          h('h2', { className: 'dbs-title' }, t('settings.title')),
+          h('p', { className: 'dbs-intro' }, t('settings.intro')),
+        ),
+        row(
+          t('settings.defaultMode'),
+          t('settings.defaultMode.desc'),
+          h(
+            'select',
+            {
+              className: 'dbs-select',
+              value: settings.defaultMode,
+              onChange: (event) => update({ defaultMode: event.target.value }),
+            },
+            h('option', { value: 'pwsh' }, t('mode.pwsh')),
+            h('option', { value: 'bash' }, t('mode.bashSession')),
+          ),
+        ),
+        row(
+          t('settings.global'),
+          t('settings.global.desc'),
+          h(
+            'button',
+            {
+              type: 'button',
+              role: 'switch',
+              'aria-checked': settings.global,
+              'aria-label': t('settings.global'),
+              className: 'dbs-switch',
+              'data-on': String(settings.global),
+              onClick: () => update({ global: !settings.global }),
+            },
+            h('span', { className: 'dbs-knob' }),
+          ),
+          settings.global ? h('div', { className: 'dbs-warning' }, t('settings.globalWarning')) : null,
+        ),
+        row(
+          t('settings.bashPath'),
+          t('settings.bashPath.desc'),
+          h(
+            React.Fragment,
+            null,
+            h('input', {
+              className: 'dbs-input',
+              value: settings.bashPath,
+              placeholder: t('settings.bashPath.placeholder'),
+              spellCheck: false,
+              onChange: (event) => update({ bashPath: event.target.value }),
+            }),
+            h(
+              'button',
+              { type: 'button', className: 'dbs-secondary', disabled: detectBusy, onClick: () => void detect() },
+              detectBusy ? '…' : t('settings.detect'),
+            ),
+          ),
+          h(
+            'div',
+            { className: 'dbs-hint' },
+            detected === null
+              ? null
+              : detected.ok
+                ? h(React.Fragment, null, `${t('settings.detected')}: `, h('span', { className: 'dbs-code' }, detected.path))
+                : `${t('settings.detectFailed')}: ${detected.error}`,
+          ),
+        ),
+        row(
+          t('settings.timeout'),
+          t('settings.timeout.desc'),
+          h('input', {
+            className: 'dbs-input dbs-number',
+            type: 'number',
+            min: 1000,
+            max: 600000,
+            step: 1000,
+            value: settings.timeoutMs,
+            onChange: (event) => update({ timeoutMs: Number(event.target.value) }),
+          }),
+        ),
+        h(
+          'div',
+          { className: 'dbs-actions' },
+          h(
+            'button',
+            { type: 'button', className: 'dbs-primary', disabled: saving, onClick: () => void save() },
+            saving ? t('settings.saving') : t('settings.save'),
+          ),
+          status === null
+            ? null
+            : h('span', { className: 'dbs-status', 'data-kind': status.kind, role: 'status' }, status.text),
+        ),
+      )
+    }
+
 
     return {
       inject: ['slots', 'locale', 'remote', 'remote.commands'],
@@ -412,6 +639,12 @@ window.__ModuleLoader__.load({
             }),
           'dsh-bash-env: dictionaries',
         )
+        let t = (key) => key
+        try {
+          t = ctx.locale.bind(NS)
+        } catch (error) {
+          console.warn('[dsh-bash-env] locale bind unavailable:', error)
+        }
         ctx.slots.inject('conversation.input.left', () =>
           ctx.slots.register(
             {
@@ -430,6 +663,36 @@ window.__ModuleLoader__.load({
             TerminalSelect,
           ),
         )
+        try {
+          ctx.slots.inject('settings.section', () =>
+            ctx.slots.register(
+              {
+                name: 'settings.section',
+                id: PACKAGE,
+                order: 20,
+                label: () => t('settings.nav'),
+                locale: NS,
+              },
+              (props) => h(SettingsPage, { ...props, t }),
+            ),
+          )
+        } catch (error) {
+          console.warn('[dsh-bash-env] settings.section unavailable:', error)
+        }
+        try {
+          ctx.slots.inject('settings.section.icon', () =>
+            ctx.slots.register(
+              {
+                name: 'settings.section.icon',
+                id: PACKAGE,
+                order: 20,
+              },
+              () => h(TerminalGlyph, {}),
+            ),
+          )
+        } catch (error) {
+          console.warn('[dsh-bash-env] settings.section.icon unavailable:', error)
+        }
       },
     }
   },

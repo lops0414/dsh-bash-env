@@ -1,6 +1,6 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, isAbsolute, join } from 'node:path'
 import { resolveGitBashPath } from './shell.js'
 import { createBashTool } from './tool.js'
 
@@ -15,7 +15,9 @@ import { createBashTool } from './tool.js'
  * - 因此不存在替换宿主 shell 时的启动竞态，也不会让 sessionController 不可用。
  */
 
-const STATE_VERSION = 1
+const STATE_VERSION = 2
+const DEFAULT_TIMEOUT_MS = 120000
+const MAX_TIMEOUT_MS = 600000
 
 const LANGUAGE_RULE = [
   '## Language',
@@ -37,7 +39,14 @@ function stateFile() {
 }
 
 function emptyState() {
-  return { version: STATE_VERSION, global: false, sessions: {} }
+  return {
+    version: STATE_VERSION,
+    global: false,
+    defaultMode: 'pwsh',
+    bashPath: '',
+    timeoutMs: DEFAULT_TIMEOUT_MS,
+    sessions: {},
+  }
 }
 
 function loadState() {
@@ -45,6 +54,10 @@ function loadState() {
     const raw = JSON.parse(readFileSync(stateFile(), 'utf8').replace(/^\uFEFF/, ''))
     const state = emptyState()
     state.global = raw?.global === true
+    state.defaultMode = raw?.defaultMode === 'bash' ? 'bash' : 'pwsh'
+    state.bashPath = typeof raw?.bashPath === 'string' ? raw.bashPath : ''
+    const timeout = Number(raw?.timeoutMs)
+    if (Number.isFinite(timeout)) state.timeoutMs = Math.min(MAX_TIMEOUT_MS, Math.max(1000, Math.trunc(timeout)))
     if (raw?.sessions !== null && typeof raw?.sessions === 'object') {
       for (const [id, mode] of Object.entries(raw.sessions)) {
         if (typeof id === 'string' && (mode === 'bash' || mode === 'pwsh')) state.sessions[id] = mode
@@ -97,8 +110,33 @@ export function apply(ctx) {
     return defineToolPromise
   }
 
+  const validateBashPath = (value) => {
+    const path = typeof value === 'string' ? value.trim() : ''
+    if (path.length === 0) return ''
+    if (!isAbsolute(path)) throw new Error('Git Bash 路径必须是绝对路径')
+    if (!existsSync(path)) throw new Error(`Git Bash 路径不存在：${path}`)
+    let stat
+    try {
+      stat = statSync(path)
+    } catch {
+      throw new Error(`无法读取 Git Bash 路径：${path}`)
+    }
+    if (!stat.isFile()) throw new Error(`Git Bash 路径不是文件：${path}`)
+    return path
+  }
+
+  const detectBashPath = (configured = state.bashPath) => {
+    if (configured.length > 0) return validateBashPath(configured)
+    return resolveGitBashPath(process.env.DSH_GIT_BASH)
+  }
+
   const ensureBashPath = () => {
-    bashPathPromise ??= Promise.resolve().then(() => resolveGitBashPath(process.env.DSH_GIT_BASH))
+    bashPathPromise ??= Promise.resolve()
+      .then(() => detectBashPath())
+      .catch((error) => {
+        bashPathPromise = undefined
+        throw error
+      })
     return bashPathPromise
   }
 
@@ -118,7 +156,7 @@ export function apply(ctx) {
   const modeOf = (agent) => {
     const explicit = overrideOf(agent)
     if (explicit === 'bash' || explicit === 'pwsh') return explicit
-    return state.global ? 'bash' : 'pwsh'
+    return state.global ? 'bash' : state.defaultMode
   }
   const scopeOf = (agent) => {
     if (overrideOf(agent) !== undefined) return 'session'
@@ -184,6 +222,7 @@ export function apply(ctx) {
         defineTool,
         ctx: isolated,
         bashPath,
+        timeoutMs: state.timeoutMs,
         onWarning: (message) => ctx.logger.warn(`dsh-bash-env: ${message}`),
       })
     }
@@ -244,6 +283,19 @@ export function apply(ctx) {
 
   const applyAll = async () => {
     await Promise.all(ctx.agents.list().map((agent) => applyAgent(agent)))
+  }
+
+  /** 路径或超时改变后，现有 bash Agent 需要重建执行器实例。 */
+  const rebuildBashAgents = async () => {
+    bashPathPromise = undefined
+    for (const agent of ctx.agents.list()) {
+      const record = records.get(agent)
+      if (record === undefined || record.mode !== 'bash') continue
+      unmountBash(record)
+      record.mode = undefined
+      record.toolDefinition = undefined
+      await applyAgent(agent)
+    }
   }
 
   // 所有 Agent 都有中文回复规则；Git Bash 说明只挂在切换后的 Agent 上。
@@ -348,31 +400,142 @@ export function apply(ctx) {
     }),
   )
 
+  const publicSettings = () => ({
+    global: state.global,
+    defaultMode: state.defaultMode,
+    bashPath: state.bashPath,
+    timeoutMs: state.timeoutMs,
+  })
+
+  const detectResult = (pathOverride) => {
+    try {
+      const candidate = typeof pathOverride === 'string' ? pathOverride.trim() : ''
+      return { ok: true, path: candidate.length > 0 ? validateBashPath(candidate) : detectBashPath() }
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
+  const sendJson = (response, status, value) => {
+    response.statusCode = status
+    response.setHeader('content-type', 'application/json; charset=utf-8')
+    response.end(JSON.stringify(value))
+  }
+
+  const readJsonBody = (request) =>
+    new Promise((resolve, reject) => {
+      let body = ''
+      request.setEncoding('utf8')
+      request.on('data', (chunk) => {
+        body += chunk
+        if (body.length > 65536) {
+          reject(new Error('请求体过大'))
+          request.destroy()
+        }
+      })
+      request.on('end', () => {
+        try {
+          resolve(JSON.parse(body))
+        } catch {
+          reject(new Error('请求体不是合法 JSON'))
+        }
+      })
+      request.on('error', reject)
+    })
+
+  const updateSettings = async (input) => {
+    if (typeof input.global !== 'boolean') throw new Error('global 必须是布尔值')
+    if (input.defaultMode !== 'pwsh' && input.defaultMode !== 'bash') throw new Error('defaultMode 必须是 pwsh 或 bash')
+    const bashPath = validateBashPath(input.bashPath)
+    const timeoutMs = Number(input.timeoutMs)
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > MAX_TIMEOUT_MS) {
+      throw new Error(`timeoutMs 必须是 1000-${MAX_TIMEOUT_MS} 的整数`)
+    }
+
+    const executorChanged = bashPath !== state.bashPath || timeoutMs !== state.timeoutMs
+    const turningGlobalOn = input.global && !state.global
+    state.global = input.global
+    state.defaultMode = input.defaultMode
+    state.bashPath = bashPath
+    state.timeoutMs = timeoutMs
+    if (turningGlobalOn) state.sessions = {}
+    save()
+
+    if (executorChanged) bashPathPromise = undefined
+    await applyAll()
+    if (executorChanged) await rebuildBashAgents()
+    return publicSettings()
+  }
+
   // 选择器挂载时读取状态：用只读 HTTP 路由，避免每次打开页面都往会话日志里写
   // 一次 /terminal status 命令记录。
   const webServer = ctx.get('webServer')
   if (webServer !== undefined) {
-    ctx.effect(() =>
-      webServer.register({
-        path: '/plugins/dsh-bash-env/terminal-state',
-        resource: (request) => {
-          const url = new URL(request.url)
-          const sessionId = url.searchParams.get('session') ?? ''
-          const agent = ctx.agents.get(sessionId)
-          const mode = agent !== undefined ? modeOf(agent) : (state.sessions[sessionId] ?? (state.global ? 'bash' : 'pwsh'))
-          const scope = agent !== undefined
-            ? scopeOf(agent)
-            : state.sessions[sessionId] !== undefined
-              ? 'session'
-              : state.global
-                ? 'global'
-                : 'default'
-          return new Response(JSON.stringify({ mode, scope }), {
-            headers: { 'content-type': 'application/json; charset=utf-8' },
-          })
-        },
-      }),
-    )
+    ctx.effect(() => {
+      const disposers = [
+        webServer.register({
+          path: '/plugins/dsh-bash-env/terminal-state',
+          resource: (request) => {
+            const url = new URL(request.url)
+            const sessionId = url.searchParams.get('session') ?? ''
+            const agent = ctx.agents.get(sessionId)
+            const mode = agent !== undefined
+              ? modeOf(agent)
+              : (state.sessions[sessionId] ?? (state.global ? 'bash' : state.defaultMode))
+            const scope = agent !== undefined
+              ? scopeOf(agent)
+              : state.sessions[sessionId] !== undefined
+                ? 'session'
+                : state.global
+                  ? 'global'
+                  : 'default'
+            return new Response(JSON.stringify({ mode, scope }), {
+              headers: { 'content-type': 'application/json; charset=utf-8' },
+            })
+          },
+        }),
+        webServer.register({
+          path: '/plugins/dsh-bash-env/settings',
+          handler: (request, response) => {
+            if (request.method === 'GET') {
+              sendJson(response, 200, { ok: true, settings: publicSettings(), detected: detectResult() })
+              return
+            }
+            if (request.method !== 'POST') {
+              response.statusCode = 405
+              response.setHeader('allow', 'GET, POST')
+              response.end()
+              return
+            }
+            void readJsonBody(request)
+              .then(async (body) => {
+                const settings = await updateSettings(body)
+                sendJson(response, 200, { ok: true, settings, detected: detectResult() })
+              })
+              .catch((error) => {
+                sendJson(response, 400, { ok: false, error: error instanceof Error ? error.message : String(error) })
+              })
+          },
+        }),
+        webServer.register({
+          path: '/plugins/dsh-bash-env/detect',
+          handler: (request, response) => {
+            if (request.method !== 'GET') {
+              response.statusCode = 405
+              response.setHeader('allow', 'GET')
+              response.end()
+              return
+            }
+            const url = new URL(request.url ?? '/', 'http://127.0.0.1')
+            const result = detectResult(url.searchParams.get('path') ?? '')
+            sendJson(response, result.ok ? 200 : 500, result)
+          },
+        }),
+      ]
+      return () => {
+        for (const dispose of disposers) dispose()
+      }
+    })
   }
 
   if (state.global) {

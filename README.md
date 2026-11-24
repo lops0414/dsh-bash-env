@@ -1,10 +1,11 @@
 # dsh-bash-env
 
 DeepSeek Harness 的 Windows 终端插件：在输入框「完全权限」右侧加一个**终端选择器**，
-按会话切到 **Git Bash（MSYS2）**，或明确确认后做**全局替换**。只有一个插件卡片。
+按会话切到 **Git Bash（MSYS2）**；全局替换、默认终端、bash 路径和超时在插件自己的
+**设置 → Git Bash 终端** 页面里配置。只有一个插件卡片。
 
 > ⚠️ **全局替换的代价**：所有 Agent 的 `pwsh` 都会被隐藏，依赖 PowerShell 的 Agent / 子 Agent
-> 会异常。选择器会先弹确认框，并明确写出这条警告。只想一个会话用 bash 时，选「本会话」即可。
+> 会异常。全局开关在设置页里，旁边会直接显示警告；只想一个会话用 bash 时，用输入框旁的选择器即可。
 
 ---
 
@@ -33,19 +34,26 @@ DeepSeek Harness 的 Windows 终端插件：在输入框「完全权限」右侧
 
 ## 二、怎么用
 
-### 按会话（推荐）
+### 输入框旁的终端选择器
 
-1. 在输入框左下角、`完全权限` 的右边找到终端选择器（显示 `PowerShell` / `Git Bash`）。
-2. 选择 **Git Bash（本会话）**。
-3. 如果当前权限不是「完全访问」，先把权限切到「完全访问」——Cygwin 在受限令牌下无法创建命名管道，Git Bash 会启动失败。
-4. 执行 `uname -s`，应输出 `MINGW64_NT-...`；`pwsh` 工具会从本会话消失。
+1. 在输入框左下角、`完全权限` 的右边找到终端选择器。
+2. 菜单只有两个选项：**PowerShell** / **Git Bash**，不再区分「本会话 / 全局」。
+3. 选择 **Git Bash** 后，当前会话切换到 Git Bash；`pwsh` 从本会话消失。
+4. 如果当前权限不是「完全访问」，先把权限切到「完全访问」——Cygwin 在受限令牌下无法创建命名管道，Git Bash 会启动失败。
+5. 执行 `uname -s`，应输出 `MINGW64_NT-...`。
 
-### 全局替换
+### 设置页面：Git Bash 终端
 
-1. 选择 **Git Bash（全局）**。
-2. 确认弹窗会明确警告：所有 Agent 失去 pwsh，依赖 PowerShell 的 Agent / 子 Agent 会异常。
-3. 确认后，所有现存 Agent 和之后创建的 Agent 都使用 Git Bash。
-4. 随时选择 **PowerShell** 可把当前会话切回去；选择 `/terminal off` 可清空全局和会话设置。
+从 **设置 → Git Bash 终端** 打开独立配置页（和上下文压缩插件的设置页一样，是插件自己注册的 settings section）：
+
+| 选项 | 说明 |
+|---|---|
+| **新会话默认终端** | `PowerShell` / `Git Bash`。没有单独切换过的会话使用它。 |
+| **对所有 Agent 生效（全局替换）** | 开启后所有现存和新建 Agent 都使用 Git Bash；依赖 PowerShell 的 Agent/子代理会异常。设置页会直接显示警告。 |
+| **Git Bash 路径** | 留空自动探测；自定义时填 `bash.exe` 绝对路径，可点「重新检测」验证。 |
+| **命令超时（毫秒）** | 1000–600000，默认 120000；单次工具调用仍可覆盖。 |
+
+保存后立即应用到现有 Agent；路径或超时变化会重建现有 bash 执行器。
 
 ### 斜杠命令
 
@@ -53,8 +61,8 @@ DeepSeek Harness 的 Windows 终端插件：在输入框「完全权限」右侧
 
 ```text
 /terminal status     # 当前终端与作用域
-/terminal bash       # 仅本会话用 Git Bash
-/terminal pwsh       # 仅本会话用 PowerShell
+/terminal bash       # 本会话用 Git Bash
+/terminal pwsh       # 本会话用 PowerShell
 /terminal global     # 全局 Git Bash（有风险）
 /terminal off        # 清空全局和会话设置
 ```
@@ -125,7 +133,7 @@ stderr 同样是 UTF-8。
 - **没有 `run_in_background`**：这个自定义 `bash` 工具是前台执行。需要后台任务时用其它终端/Job 工具。
 - **必须完全访问**：`read-only` / `workspace-write` 下 Cygwin 无法启动；工具会直接报错并提示切换权限，不会悄悄退回无限制执行。
 - **不是沙箱**：完全访问下命令以 Harness 进程权限运行；插件不提供额外的文件隔离。
-- **全局替换是进程内全局**：切换对所有 Agent 生效，包括子 Agent；确认框会提示风险。
+- **全局替换是进程内全局**：在设置页开启后对所有 Agent 生效，包括子 Agent；设置页会显示警告。
 - **UI 需要刷新一次**：新安装的 Client 模块要刷新页面才会出现选择器。
 - **第三方原生程序可能自说自话**：如果某个程序内部强制使用 GBK/UTF-16 写文件或网络协议，工具层的 UTF-8 解码无法改变它；但常见的 cmd / PowerShell / Python / Git Bash 输出已统一为 UTF-8。
 
@@ -133,7 +141,7 @@ stderr 同样是 UTF-8。
 
 ## 六、社区调查
 
-写之前先查了同类插件，结论是“有类似实现，但没有一个同时提供「一个卡片 + 按会话/全局二选一 + 明确警告」”：
+写之前先查了同类插件，结论是“有类似实现，但没有一个同时提供「一个卡片 + 输入框旁按会话切换 + 设置页全局开关 + 明确警告」”：
 
 1. **[Shingwha/dsh-gitbash](https://github.com/Shingwha/dsh-gitbash)** —— 最接近。自定义 `ctx.shell` 执行器，
    自动探测 Git for Windows，替换 PowerShell，并用 `tools.restrict({ deny: ['pwsh'] })` 移除每个 Agent 的 pwsh。
@@ -172,7 +180,10 @@ node --check client.js
 - `workdir` 相对路径正确解析
 - 托管环境变量可用：`DSH_SESSION_ID` / `DSH_HOME` / `DSH_PROFILE` / `DSH_SHELL`
 - 选择器状态路由可用：`GET /plugins/dsh-bash-env/terminal-state?session=<id>` 返回 `{"mode":"bash","scope":"session"}`
+- 设置读写可用：`GET/POST /plugins/dsh-bash-env/settings`
+- 路径检测可用：`GET /plugins/dsh-bash-env/detect?path=<abs bash.exe>` 返回 `{"ok":true,"path":"D:\\Apps\\Git\\bin\\bash.exe"}`
+- 设置页已注册到 `settings.section`，标签为「Git Bash 终端」
 - Client boot graph 已包含 `dsh-bash-env`（locale / ui-conversation / ui-commands / api-remotes 依赖齐全）
 - 宿主 `sessionController` 保持 active，不再出现历史加载失败
 
-仍需在 GUI 里刷新页面确认选择器的实际渲染位置与确认弹窗。
+仍需在 GUI 里刷新页面确认选择器/设置页的实际渲染位置。

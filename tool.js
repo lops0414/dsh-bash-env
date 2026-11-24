@@ -19,10 +19,10 @@ const GRACE_MS = 3000
 
 const field = (value) => ({ get: () => value })
 
-function executorConfig() {
+function executorConfig(timeoutMs) {
   return {
     cwd: field(undefined),
-    timeoutMs: field(DEFAULT_TIMEOUT_MS),
+    timeoutMs: field(timeoutMs),
     maxTimeoutMs: field(MAX_TIMEOUT_MS),
     maxOutputBytes: field(MAX_OUTPUT_BYTES),
     maxSpillBytes: field(MAX_SPILL_BYTES),
@@ -63,7 +63,7 @@ function renderResult(result) {
  * @param options.bashPath Git Bash 的 bash.exe 路径。
  * @param options.onWarning 需要记录但不暴露给模型的告警。
  */
-export function createBashTool({ Base, defineTool, ctx, bashPath, onWarning }) {
+export function createBashTool({ Base, defineTool, ctx, bashPath, timeoutMs = DEFAULT_TIMEOUT_MS, onWarning }) {
   class GitBashLocal extends Base {
     async execute(spec) {
       // Windows 原生程序默认按控制台代码页（通常 936/GBK）输出中文。
@@ -91,7 +91,7 @@ export function createBashTool({ Base, defineTool, ctx, bashPath, onWarning }) {
     }
   }
 
-  const executor = new GitBashLocal(ctx, executorConfig())
+  const executor = new GitBashLocal(ctx, executorConfig(timeoutMs))
 
   return defineTool({
     name: 'bash',
@@ -115,7 +115,7 @@ export function createBashTool({ Base, defineTool, ctx, bashPath, onWarning }) {
       },
       timeoutMs: {
         type: 'number',
-        description: 'Timeout in milliseconds. Defaults to 120000; capped at 600000.',
+        description: 'Timeout in milliseconds. Defaults to the configured terminal timeout; capped at 600000.',
       },
       workdir: {
         type: 'string',
