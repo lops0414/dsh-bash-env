@@ -63,6 +63,21 @@ window.__ModuleLoader__.load({
       return { ok: true, text: command.text ?? '' }
     }
 
+    async function fetchState(sessionId) {
+      try {
+        const response = await fetch(
+          `/plugins/dsh-bash-env/terminal-state?session=${encodeURIComponent(sessionId)}`,
+          { headers: { accept: 'application/json' } },
+        )
+        if (!response.ok) return { ok: false, error: `HTTP ${response.status}` }
+        const data = await response.json()
+        if (data?.mode !== 'bash' && data?.mode !== 'pwsh') return { ok: false, error: 'invalid terminal state' }
+        return { ok: true, text: `mode=${data.mode} scope=${data.scope}` }
+      } catch (failure) {
+        return { ok: false, error: String(failure) }
+      }
+    }
+
     function TerminalSelect({ t, terminal }) {
       const [mode, setMode] = React.useState(null)
       const [scope, setScope] = React.useState('default')
@@ -177,7 +192,8 @@ window.__ModuleLoader__.load({
               locale: NS,
               inject: (sessionId) => ({
                 terminal: {
-                  status: () => execute(ctx, sessionId, '/terminal status'),
+                  sessionId,
+                  status: () => fetchState(sessionId),
                   set: (arg) => execute(ctx, sessionId, `/terminal ${arg}`),
                 },
               }),

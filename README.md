@@ -145,6 +145,9 @@ node --check client.js
 - `cygpath` 可用，`pwd` 默认为会话工作目录 `D:\contribute\dsh-bash-env`
 - 非零退出码与 stderr 渲染正确：`[stderr] ... [exit code: 3]`
 - `workdir` 相对路径正确解析
+- 托管环境变量可用：`DSH_SESSION_ID` / `DSH_HOME` / `DSH_PROFILE` / `DSH_SHELL`
+- 选择器状态路由可用：`GET /plugins/dsh-bash-env/terminal-state?session=<id>` 返回 `{"mode":"bash","scope":"session"}`
+- Client boot graph 已包含 `dsh-bash-env`（locale / ui-conversation / ui-commands / api-remotes 依赖齐全）
 - 宿主 `sessionController` 保持 active，不再出现历史加载失败
 
 仍需在 GUI 里刷新页面确认选择器的实际渲染位置与确认弹窗。

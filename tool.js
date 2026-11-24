@@ -135,10 +135,19 @@ export function createBashTool({ Base, defineTool, ctx, bashPath, onWarning }) {
         return isAbsolute(args.workdir) ? args.workdir : resolvePath(base, args.workdir)
       })()
 
+      let dshEnv
+      try {
+        const shellEnv = ctx.get('shellEnv')
+        if (shellEnv !== undefined && typeof shellEnv.collect === 'function') dshEnv = shellEnv.collect(exec)
+      } catch (error) {
+        onWarning?.(`无法收集 DSH_* 环境：${String(error)}`)
+      }
+
       const spec = executor.resolve({
         command: args.command,
         workdir,
         ...args.timeoutMs === undefined ? {} : { timeoutMs: args.timeoutMs },
+        ...dshEnv === undefined ? {} : { dshEnv },
         signal: exec.signal,
       })
       const handle = await executor.execute(spec)

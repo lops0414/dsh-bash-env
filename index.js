@@ -348,6 +348,33 @@ export function apply(ctx) {
     }),
   )
 
+  // 选择器挂载时读取状态：用只读 HTTP 路由，避免每次打开页面都往会话日志里写
+  // 一次 /terminal status 命令记录。
+  const webServer = ctx.get('webServer')
+  if (webServer !== undefined) {
+    ctx.effect(() =>
+      webServer.register({
+        path: '/plugins/dsh-bash-env/terminal-state',
+        resource: (request) => {
+          const url = new URL(request.url)
+          const sessionId = url.searchParams.get('session') ?? ''
+          const agent = ctx.agents.get(sessionId)
+          const mode = agent !== undefined ? modeOf(agent) : (state.sessions[sessionId] ?? (state.global ? 'bash' : 'pwsh'))
+          const scope = agent !== undefined
+            ? scopeOf(agent)
+            : state.sessions[sessionId] !== undefined
+              ? 'session'
+              : state.global
+                ? 'global'
+                : 'default'
+          return new Response(JSON.stringify({ mode, scope }), {
+            headers: { 'content-type': 'application/json; charset=utf-8' },
+          })
+        },
+      }),
+    )
+  }
+
   if (state.global) {
     ctx.logger.warn(
       'dsh-bash-env: 全局替换处于开启状态——所有 Agent 的终端都是 Git Bash，pwsh 被隐藏；依赖 PowerShell 的 Agent/子代理可能异常。',
