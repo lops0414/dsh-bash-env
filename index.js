@@ -33,6 +33,16 @@ const BASH_RULE = [
   '- 本工具的 bash 调用是前台执行；需要后台任务时使用其它可用工具。',
 ].join('\n')
 
+/**
+ * Windows PowerShell 5.1 的 Get-Content 默认按 ANSI/OEM 读取文件，
+ * 读 UTF-8 中文文件会乱码。原生 pwsh 工具的命令在 pre-execute 阶段
+ * 统一加上这组默认参数；PowerShell 7 本身默认 UTF-8，加前缀也无害。
+ */
+const PS_UTF8_PREAMBLE =
+  "$PSDefaultParameterValues['Get-Content:Encoding']='utf8'; " +
+  "$PSDefaultParameterValues['Select-String:Encoding']='utf8'; " +
+  "$PSDefaultParameterValues['Import-Csv:Encoding']='utf8'; "
+
 function stateFile() {
   const home = process.env.DSH_HOME ?? join(homedir(), '.dsh')
   return join(home, 'dsh-bash-env', 'state.json')
@@ -45,6 +55,7 @@ function emptyState() {
     defaultMode: 'pwsh',
     bashPath: '',
     timeoutMs: DEFAULT_TIMEOUT_MS,
+    pwshUtf8: true,
     sessions: {},
   }
 }
@@ -56,6 +67,7 @@ function loadState() {
     state.global = raw?.global === true
     state.defaultMode = raw?.defaultMode === 'bash' ? 'bash' : 'pwsh'
     state.bashPath = typeof raw?.bashPath === 'string' ? raw.bashPath : ''
+    state.pwshUtf8 = raw?.pwshUtf8 !== false
     const timeout = Number(raw?.timeoutMs)
     if (Number.isFinite(timeout)) state.timeoutMs = Math.min(MAX_TIMEOUT_MS, Math.max(1000, Math.trunc(timeout)))
     if (raw?.sessions !== null && typeof raw?.sessions === 'object') {
@@ -307,6 +319,33 @@ export function apply(ctx) {
     }),
   )
 
+  // Windows PowerShell 5.1 的 Get-Content 默认按 ANSI 读取 UTF-8 文件，
+  // 在原生 pwsh 工具真正 dispatch 前统一注入 UTF-8 默认参数。
+  ctx.effect(() =>
+    ctx.on('tools/pre-execute', (exec, next) => {
+      try {
+        if (state.pwshUtf8 && (exec?.name === 'pwsh' || exec?.name === 'powershell')) {
+          const args = exec.arguments
+          const command = args?.command
+          if (
+            typeof command === 'string' &&
+            !command.includes("$PSDefaultParameterValues['Get-Content:Encoding']")
+          ) {
+            const updated = { ...args, command: PS_UTF8_PREAMBLE + command }
+            try {
+              exec.arguments = updated
+            } catch {
+              args.command = updated.command
+            }
+          }
+        }
+      } catch (error) {
+        ctx.logger.warn(`dsh-bash-env: 无法为 pwsh 注入 UTF-8 默认参数：${String(error)}`)
+      }
+      return typeof next === 'function' ? next() : undefined
+    }),
+  )
+
   // 双保险：restrict 负责“看不到”，guard 负责“就算调用也拒绝”。
   ctx.effect(() =>
     ctx.tools.guard((exec) => {
@@ -405,6 +444,7 @@ export function apply(ctx) {
     defaultMode: state.defaultMode,
     bashPath: state.bashPath,
     timeoutMs: state.timeoutMs,
+    pwshUtf8: state.pwshUtf8,
   })
 
   const detectResult = (pathOverride) => {
@@ -451,6 +491,7 @@ export function apply(ctx) {
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > MAX_TIMEOUT_MS) {
       throw new Error(`timeoutMs 必须是 1000-${MAX_TIMEOUT_MS} 的整数`)
     }
+    const pwshUtf8 = input.pwshUtf8 !== false
 
     const executorChanged = bashPath !== state.bashPath || timeoutMs !== state.timeoutMs
     const turningGlobalOn = input.global && !state.global
@@ -458,6 +499,7 @@ export function apply(ctx) {
     state.defaultMode = input.defaultMode
     state.bashPath = bashPath
     state.timeoutMs = timeoutMs
+    state.pwshUtf8 = pwshUtf8
     if (turningGlobalOn) state.sessions = {}
     save()
 

@@ -50,6 +50,7 @@ DeepSeek Harness 的 Windows 终端插件：在输入框「完全权限」右侧
 |---|---|
 | **新会话默认终端** | `PowerShell` / `Git Bash`。没有单独切换过的会话使用它。 |
 | **对所有 Agent 生效（全局替换）** | 开启后所有现存和新建 Agent 都使用 Git Bash；依赖 PowerShell 的 Agent/子代理会异常。设置页会直接显示警告。 |
+| **修复 PowerShell 5.1 文件读取编码** | 默认开启；在原生 `pwsh` 命令前设置 `Get-Content` / `Select-String` / `Import-Csv` 默认 UTF-8，避免 5.1 把 UTF-8 中文文件读成乱码。 |
 | **Git Bash 路径** | 留空自动探测；自定义时填 `bash.exe` 绝对路径，可点「重新检测」验证。 |
 | **命令超时（毫秒）** | 1000–600000，默认 120000；单次工具调用仍可覆盖。 |
 
@@ -144,22 +145,35 @@ DSH 官方的 `@deepseek-ai/dsh-pwsh-local` 在每条命令前自带：
 $OutputEncoding = [System.Text.UTF8Encoding]::new($false);
 ```
 
-这不是本插件加的。本机切到 PowerShell 模式后实测原生 `pwsh` 工具：
+这解决的是**控制台输出**，不是**文件读取**。本机只装了 Windows PowerShell 5.1，实测：
 
 ```text
-中文来自原生 pwsh 工具
-[Console]::OutputEncoding.WebName → utf-8
-$OutputEncoding.WebName          → utf-8
+Write-Output '中文来自原生 pwsh 工具'        → 正常
+Get-Content -TotalCount 4 README.md          → 乱码（5.1 默认按 ANSI 读 UTF-8 文件）
+Get-Content -Encoding UTF8 -TotalCount 4 ... → 正常
 ```
 
-所以原生 `pwsh` 工具本身就不会中文乱码；本插件在 PowerShell 模式下不会改变它。
+所以本插件在 `tools/pre-execute` 阶段给原生 `pwsh` 工具的命令注入：
+
+```powershell
+$PSDefaultParameterValues['Get-Content:Encoding']='utf8';
+$PSDefaultParameterValues['Select-String:Encoding']='utf8';
+$PSDefaultParameterValues['Import-Csv:Encoding']='utf8';
+```
+
+然后才是原命令。实测同一个 `Get-Content -TotalCount 4 README.md` 已经输出正确中文，不需要模型自己记得加 `-Encoding UTF8`。
+
+- 设置页有开关「修复 PowerShell 5.1 文件读取编码」，默认开启；如果你的文件确实是 ANSI/GBK，可以关掉。
+- PowerShell 7 默认 UTF-8，加这组默认参数也无害。
+- 这是本插件对原生 `pwsh` 工具的增强，不是 DSH 自带行为。
 
 ### 3. 结论
 
 | 路径 | 中文输出 | 来源 |
 |---|---|---|
 | 输入框选 **Git Bash** → 本插件 `bash` 工具 | UTF-8 | 本插件的 `chcp 65001` + locale |
-| 输入框选 **PowerShell** → 原生 `pwsh` 工具 | UTF-8 | DSH 自带的 `ENCODING_PREAMBLE` |
+| 输入框选 **PowerShell** → 原生 `pwsh` 的 `Write-Output` | UTF-8 | DSH 自带的 `ENCODING_PREAMBLE` |
+| 输入框选 **PowerShell** → 原生 `pwsh` 的 `Get-Content` 读 UTF-8 文件 | UTF-8 | 本插件的 `tools/pre-execute` + 设置开关 |
 | 在 `bash` 工具里再调用 `powershell.exe` / `cmd.exe` / `python` | UTF-8 | 本插件的 `chcp 65001` + locale |
 
 > 旧截图里出现 `Linux`、`bash 5.1.16` 和乱码，那是第一版误把 `C:\Windows\System32\bash.exe`（WSL 启动器）当成 Git Bash 的旧结果。
@@ -220,6 +234,7 @@ node --check client.js
 - 托管环境变量可用：`DSH_SESSION_ID` / `DSH_HOME` / `DSH_PROFILE` / `DSH_SHELL`
 - 本插件 `bash` 工具内：`powershell.exe` / `cmd.exe` / `python` 的中文输出均为 UTF-8
 - 原生 `pwsh` 工具：`Write-Output '中文来自原生 pwsh 工具'` 正常，`[Console]::OutputEncoding` 与 `$OutputEncoding` 均为 `utf-8`
+- 原生 `pwsh` 工具：`Get-Content -TotalCount 4 README.md` 输出正确中文（`tools/pre-execute` 注入默认 UTF-8；关闭设置开关会复现 5.1 的 ANSI 乱码）
 - 选择器状态路由可用：`GET /plugins/dsh-bash-env/terminal-state?session=<id>` 返回 `{"mode":"bash","scope":"session"}`
 - 设置读写可用：`GET/POST /plugins/dsh-bash-env/settings`
 - 路径检测可用：`GET /plugins/dsh-bash-env/detect?path=<abs bash.exe>` 返回 `{"ok":true,"path":"D:\\Apps\\Git\\bin\\bash.exe"}`
