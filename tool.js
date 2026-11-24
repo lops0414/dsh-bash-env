@@ -66,7 +66,28 @@ function renderResult(result) {
 export function createBashTool({ Base, defineTool, ctx, bashPath, onWarning }) {
   class GitBashLocal extends Base {
     async execute(spec) {
-      return this.executeArgv(spec, [bashPath, '--noprofile', '--norc', '-c', spec.command])
+      // Windows 原生程序默认按控制台代码页（通常 936/GBK）输出中文。
+      // 每次调用先切到 65001，让 cmd / powershell / python 等也输出 UTF-8；
+      // POSIX 工具的 locale 由 spawnSpec 里的 LANG/LC_ALL 固定为 UTF-8。
+      const prefix = process.platform === 'win32'
+        ? 'chcp.com 65001 >/dev/null 2>&1 || true\n'
+        : ''
+      return this.executeArgv(spec, [bashPath, '--noprofile', '--norc', '-c', prefix + spec.command])
+    }
+
+    spawnSpec(spec, argv, stdoutMaxBytes, signal) {
+      const spawn = super.spawnSpec(spec, argv, stdoutMaxBytes, signal)
+      return {
+        ...spawn,
+        env: {
+          ...spawn.env,
+          LANG: 'C.UTF-8',
+          LC_ALL: 'C.UTF-8',
+          LC_CTYPE: 'C.UTF-8',
+          PYTHONUTF8: '1',
+          PYTHONIOENCODING: 'utf-8',
+        },
+      }
     }
   }
 

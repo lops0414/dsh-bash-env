@@ -96,17 +96,41 @@ D:\contribute\dsh-bash-env
 
 ---
 
-## 四、已知限制
+## 四、UTF-8 / 中文输出
+
+工具在每条命令前做两件事：
+
+1. 执行 `chcp.com 65001`，把 Windows 控制台代码页切到 UTF-8；
+2. 注入 `LANG=C.UTF-8`、`LC_ALL=C.UTF-8`、`LC_CTYPE=C.UTF-8`、`PYTHONUTF8=1`、`PYTHONIOENCODING=utf-8`。
+
+因此以下来源的中文都不再乱码（已实测）：
+
+```text
+printf 'POSIX 中文'
+cmd.exe /c "echo cmd 中文"
+powershell.exe -NoProfile -Command "Write-Output 'powershell 中文'"
+python -c "print('python 中文')"
+```
+
+stderr 同样是 UTF-8。
+
+> 旧的截图里出现 `Linux`、`bash 5.1.16` 和乱码，那是第一版误把 `C:\Windows\System32\bash.exe`（WSL 启动器）当成 Git Bash 的旧结果。
+> 现在探测顺序会跳过 `System32`/`SysWOW64`/`WindowsApps`，并优先使用 `git.exe` 推导出的 `<Git>\bin\bash.exe`。
+
+---
+
+## 五、已知限制
 
 - **没有 `run_in_background`**：这个自定义 `bash` 工具是前台执行。需要后台任务时用其它终端/Job 工具。
 - **必须完全访问**：`read-only` / `workspace-write` 下 Cygwin 无法启动；工具会直接报错并提示切换权限，不会悄悄退回无限制执行。
 - **不是沙箱**：完全访问下命令以 Harness 进程权限运行；插件不提供额外的文件隔离。
 - **全局替换是进程内全局**：切换对所有 Agent 生效，包括子 Agent；确认框会提示风险。
 - **UI 需要刷新一次**：新安装的 Client 模块要刷新页面才会出现选择器。
+- **第三方原生程序可能自说自话**：如果某个程序内部强制使用 GBK/UTF-16 写文件或网络协议，工具层的 UTF-8 解码无法改变它；但常见的 cmd / PowerShell / Python / Git Bash 输出已统一为 UTF-8。
 
 ---
 
-## 五、社区调查
+## 六、社区调查
 
 写之前先查了同类插件，结论是“有类似实现，但没有一个同时提供「一个卡片 + 按会话/全局二选一 + 明确警告」”：
 
@@ -129,7 +153,7 @@ D:\contribute\dsh-bash-env
 
 ---
 
-## 六、开发与验证
+## 七、开发与验证
 
 ```bash
 node --check index.js
