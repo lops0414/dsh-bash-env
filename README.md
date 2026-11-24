@@ -107,23 +107,62 @@ D:\contribute\dsh-bash-env
 
 ## 四、UTF-8 / 中文输出
 
-工具在每条命令前做两件事：
+这里要区分两条路径，避免把 DSH 自带能力算成插件增强。
+
+### 1. 通过本插件的 `bash` 工具调用 PowerShell / cmd / Python
+
+每条 bash 命令执行前，插件会：
 
 1. 执行 `chcp.com 65001`，把 Windows 控制台代码页切到 UTF-8；
 2. 注入 `LANG=C.UTF-8`、`LC_ALL=C.UTF-8`、`LC_CTYPE=C.UTF-8`、`PYTHONUTF8=1`、`PYTHONIOENCODING=utf-8`。
 
-因此以下来源的中文都不再乱码（已实测）：
+实测（都从本插件的 `bash` 工具发起）：
 
 ```text
 printf 'POSIX 中文'
 cmd.exe /c "echo cmd 中文"
-powershell.exe -NoProfile -Command "Write-Output 'powershell 中文'"
+powershell.exe -NoProfile -Command "Write-Output '中文来自 powershell.exe（bash 工具内）'"
 python -c "print('python 中文')"
 ```
 
-stderr 同样是 UTF-8。
+输出全部为正确中文，stderr 同样。  
+PowerShell 子进程里的编码实测：
 
-> 旧的截图里出现 `Linux`、`bash 5.1.16` 和乱码，那是第一版误把 `C:\Windows\System32\bash.exe`（WSL 启动器）当成 Git Bash 的旧结果。
+```text
+[Console]::OutputEncoding.WebName → utf-8
+$OutputEncoding.WebName            → us-ascii
+```
+
+`$OutputEncoding` 是 PowerShell 对“管道传给原生程序”的默认编码，不影响控制台中文输出；`Write-Output` 显示中文正常。如果你要在 PowerShell 里把中文通过管道传给原生程序，需要在该 PowerShell 命令内部自行设置 `$OutputEncoding`。
+
+### 2. 原生 `pwsh` 工具（输入框选 PowerShell）
+
+DSH 官方的 `@deepseek-ai/dsh-pwsh-local` 在每条命令前自带：
+
+```powershell
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false);
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false);
+```
+
+这不是本插件加的。本机切到 PowerShell 模式后实测原生 `pwsh` 工具：
+
+```text
+中文来自原生 pwsh 工具
+[Console]::OutputEncoding.WebName → utf-8
+$OutputEncoding.WebName          → utf-8
+```
+
+所以原生 `pwsh` 工具本身就不会中文乱码；本插件在 PowerShell 模式下不会改变它。
+
+### 3. 结论
+
+| 路径 | 中文输出 | 来源 |
+|---|---|---|
+| 输入框选 **Git Bash** → 本插件 `bash` 工具 | UTF-8 | 本插件的 `chcp 65001` + locale |
+| 输入框选 **PowerShell** → 原生 `pwsh` 工具 | UTF-8 | DSH 自带的 `ENCODING_PREAMBLE` |
+| 在 `bash` 工具里再调用 `powershell.exe` / `cmd.exe` / `python` | UTF-8 | 本插件的 `chcp 65001` + locale |
+
+> 旧截图里出现 `Linux`、`bash 5.1.16` 和乱码，那是第一版误把 `C:\Windows\System32\bash.exe`（WSL 启动器）当成 Git Bash 的旧结果。
 > 现在探测顺序会跳过 `System32`/`SysWOW64`/`WindowsApps`，并优先使用 `git.exe` 推导出的 `<Git>\bin\bash.exe`。
 
 ---
@@ -179,6 +218,8 @@ node --check client.js
 - 非零退出码与 stderr 渲染正确：`[stderr] ... [exit code: 3]`
 - `workdir` 相对路径正确解析
 - 托管环境变量可用：`DSH_SESSION_ID` / `DSH_HOME` / `DSH_PROFILE` / `DSH_SHELL`
+- 本插件 `bash` 工具内：`powershell.exe` / `cmd.exe` / `python` 的中文输出均为 UTF-8
+- 原生 `pwsh` 工具：`Write-Output '中文来自原生 pwsh 工具'` 正常，`[Console]::OutputEncoding` 与 `$OutputEncoding` 均为 `utf-8`
 - 选择器状态路由可用：`GET /plugins/dsh-bash-env/terminal-state?session=<id>` 返回 `{"mode":"bash","scope":"session"}`
 - 设置读写可用：`GET/POST /plugins/dsh-bash-env/settings`
 - 路径检测可用：`GET /plugins/dsh-bash-env/detect?path=<abs bash.exe>` 返回 `{"ok":true,"path":"D:\\Apps\\Git\\bin\\bash.exe"}`
