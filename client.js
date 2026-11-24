@@ -3,6 +3,13 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const h = React.createElement
+    let createPortal
+    try {
+      const reactDom = require('react-dom')
+      createPortal = typeof reactDom.createPortal === 'function' ? reactDom.createPortal : undefined
+    } catch {
+      createPortal = undefined
+    }
 
     const NS = 'dsh-bash-env'
     const PACKAGE = 'dsh-bash-env'
@@ -42,7 +49,7 @@ window.__ModuleLoader__.load({
       '@media (hover:hover){.dbe-trigger:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}}',
       '.dbe-trigger:focus-visible{outline:var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}',
       '.dbe-trigger:disabled{opacity:.6;cursor:default}',
-      '.dbe-tile{position:relative;width:22px;height:22px;border-radius:6px;border:.5px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-module-platform);display:grid;place-items:center;color:var(--dsw-alias-label-secondary);flex:none}',
+      '.dbe-tile{position:relative;width:20px;height:20px;border:none;border-radius:0;background:transparent;display:grid;place-items:center;color:var(--dsw-alias-label-secondary);flex:none}',
       '.dbe-label{max-width:150px;overflow:hidden;text-overflow:ellipsis}',
       '.dbe-chevron{display:grid;place-items:center;color:var(--dsw-alias-label-tertiary);transition:transform .12s ease}',
       '.dbe-chevron[data-open="true"]{transform:rotate(180deg)}',
@@ -118,7 +125,7 @@ window.__ModuleLoader__.load({
           height: 14,
           fill: 'none',
           stroke: 'currentColor',
-          strokeWidth: 1.3,
+          strokeWidth: 1.1,
           strokeLinecap: 'round',
           strokeLinejoin: 'round',
           'aria-hidden': true,
@@ -149,15 +156,20 @@ window.__ModuleLoader__.load({
         h('path', { d: 'M8 2.5c2.1 2 2.1 9 0 11M8 2.5c-2.1 2-2.1 9 0 11' }),
       )
 
-    const ChevronGlyph = () => svg({ width: 12, height: 12, strokeWidth: 1.4 }, h('path', { d: 'M4 6.5 8 10l4-3.5' }))
+    const ChevronGlyph = () => svg({ width: 12, height: 12, strokeWidth: 1.2 }, h('path', { d: 'M4 6.5 8 10l4-3.5' }))
 
-    const CheckGlyph = () => svg({ width: 14, height: 14, strokeWidth: 1.6 }, h('path', { d: 'M3.5 8.5l3 3 6-6' }))
+    const CheckGlyph = () => svg({ width: 14, height: 14, strokeWidth: 1.5 }, h('path', { d: 'M3.5 8.5l3 3 6-6' }))
 
     const OPTIONS = [
       { key: 'pwsh', label: 'mode.pwsh', icon: PowerShellGlyph },
       { key: 'bash', label: 'mode.bashSession', icon: TerminalGlyph },
       { key: 'global', label: 'mode.bashGlobal', icon: GlobeGlyph },
     ]
+
+    function Floating({ children }) {
+      if (children === null || children === undefined) return null
+      return createPortal === undefined ? h(React.Fragment, null, children) : createPortal(children, document.body)
+    }
 
     function TerminalSelect({ t, terminal }) {
       const [mode, setMode] = React.useState(null)
@@ -202,12 +214,30 @@ window.__ModuleLoader__.load({
       React.useLayoutEffect(() => {
         if (!open) return undefined
         const place = () => {
-          const rect = triggerRef.current?.getBoundingClientRect()
-          if (rect === undefined) return
+          const trigger = triggerRef.current
+          if (trigger === null) return
+          const rect = trigger.getBoundingClientRect()
           const width = 214
+          let left = rect.left
+          let bottomEdge = window.innerHeight
+          // 没有 react-dom portal 时，fixed 会被带 transform 的祖先当成
+          // containing block；这里找到它并换算成祖先坐标系，避免菜单跑偏。
+          if (createPortal === undefined) {
+            let node = trigger.parentElement
+            while (node !== null && node !== document.body) {
+              const style = window.getComputedStyle(node)
+              if (style.transform !== 'none' || style.filter !== 'none' || style.perspective !== 'none') {
+                const box = node.getBoundingClientRect()
+                left = rect.left - box.left
+                bottomEdge = box.bottom
+                break
+              }
+              node = node.parentElement
+            }
+          }
           setPosition({
-            left: Math.max(8, Math.min(rect.left, window.innerWidth - width - 8)),
-            bottom: window.innerHeight - rect.top + 6,
+            left: Math.max(8, Math.min(left, window.innerWidth - width - 8)),
+            bottom: bottomEdge - rect.top + 6,
           })
         }
         place()
@@ -308,7 +338,7 @@ window.__ModuleLoader__.load({
           error === '' ? null : h('span', { className: 'dbe-dot', 'aria-hidden': true }),
         ),
         open
-          ? h(
+          ? h(Floating, null, h(
               'div',
               {
                 ref: menuRef,
@@ -333,10 +363,10 @@ window.__ModuleLoader__.load({
                   option.key === value ? h('span', { className: 'dbe-check' }, h(CheckGlyph, {})) : null,
                 ),
               ),
-            )
+            ))
           : null,
         confirming
-          ? h(
+          ? h(Floating, null, h(
               'div',
               {
                 className: 'dbe-overlay',
@@ -367,7 +397,7 @@ window.__ModuleLoader__.load({
                   h('button', { type: 'button', className: 'dbe-btn dbe-btn-danger', onClick: confirmGlobal }, t('confirm.ok')),
                 ),
               ),
-            )
+            ))
           : null,
       )
     }
