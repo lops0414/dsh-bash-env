@@ -1,0 +1,149 @@
+import { isAbsolute, resolve as resolvePath } from 'node:path'
+
+/**
+ * 自定义 bash 工具：直接实例化官方 LocalBashExecutor，但把 argv 换成 Git Bash。
+ *
+ * 为什么不挂官方 tool-bash + shell 服务：
+ * Cordis 的普通服务查找会优先命中 Host realm，Agent ctx 上再 provide 一个
+ * shell 并不能可靠地让 tool-bash 用上它（我们实测 tool-bash 仍会执行 pwsh）。
+ * 因此这里绕过 ctx.shell，直接复用 LocalBashExecutor 的进程机制（超时、
+ * 输出截断、spill、终止），只把工具面注册到 Agent 作用域。
+ *
+ * 限制：不提供 run_in_background；后台任务仍可用其它工具/终端。
+ */
+const DEFAULT_TIMEOUT_MS = 120000
+const MAX_TIMEOUT_MS = 600000
+const MAX_OUTPUT_BYTES = 64000
+const MAX_SPILL_BYTES = 64 * 1024 * 1024
+const GRACE_MS = 3000
+
+const field = (value) => ({ get: () => value })
+
+function executorConfig() {
+  return {
+    cwd: field(undefined),
+    timeoutMs: field(DEFAULT_TIMEOUT_MS),
+    maxTimeoutMs: field(MAX_TIMEOUT_MS),
+    maxOutputBytes: field(MAX_OUTPUT_BYTES),
+    maxSpillBytes: field(MAX_SPILL_BYTES),
+    graceMs: field(GRACE_MS),
+  }
+}
+
+function streamText(output) {
+  if (!output.truncated) return output.text
+  return `${output.text}\n[output truncated; full output: ${output.spillPath ?? '(unavailable)'}]`
+}
+
+function renderResult(result) {
+  const out = streamText(result.stdout)
+  const err = streamText(result.stderr)
+  let body = out
+  if (err.length > 0) {
+    if (body.length > 0 && !body.endsWith('\n')) body += '\n'
+    body += `[stderr]\n${err}`
+  }
+  if (body.length === 0) body = '(no output)'
+
+  const markers = []
+  if (result.timedOut) markers.push(`[timed out after ${result.timeoutMs}ms]`)
+  if (result.signal !== null) markers.push(`[killed by signal: ${result.signal}]`)
+  else if (typeof result.exitCode === 'number' && result.exitCode !== 0) markers.push(`[exit code: ${result.exitCode}]`)
+  if (markers.length === 0) return body
+  if (!body.endsWith('\n')) body += '\n'
+  return body + markers.join('\n')
+}
+
+/**
+ * 生成一个注册到 Agent ctx 的 bash 工具定义。
+ *
+ * @param options.Base 官方 LocalBashExecutor 类（通过 loader.import 加载）。
+ * @param options.defineTool 官方 defineTool。
+ * @param options.ctx Agent 的 scoped Context。
+ * @param options.bashPath Git Bash 的 bash.exe 路径。
+ * @param options.onWarning 需要记录但不暴露给模型的告警。
+ */
+export function createBashTool({ Base, defineTool, ctx, bashPath, onWarning }) {
+  class GitBashLocal extends Base {
+    async execute(spec) {
+      return this.executeArgv(spec, [bashPath, '--noprofile', '--norc', '-c', spec.command])
+    }
+  }
+
+  const executor = new GitBashLocal(ctx, executorConfig())
+
+  return defineTool({
+    name: 'bash',
+    description: [
+      'Execute a bash command in Git Bash (MSYS2) and return stdout/stderr.',
+      'Each call runs in a fresh non-login shell; pass `workdir` instead of using `cd`.',
+      'Windows paths (`C:\\dir`) and POSIX paths (`/c/dir`) both work; convert with cygpath when needed.',
+      'Commands run with the harness process authority after the session is switched to full access.',
+      'Provide `description` before `command` in the arguments.',
+    ].join(' '),
+    parameters: {
+      description: {
+        type: 'string',
+        required: true,
+        description: 'Clear, concise description of what this command does in active voice (5-10 words, shown in the UI).',
+      },
+      command: {
+        type: 'string',
+        required: true,
+        description: 'The bash command to execute.',
+      },
+      timeoutMs: {
+        type: 'number',
+        description: 'Timeout in milliseconds. Defaults to 120000; capped at 600000.',
+      },
+      workdir: {
+        type: 'string',
+        description: 'Working directory for this command. Defaults to the session workspace.',
+      },
+    },
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => [{ type: 'text', text: value }],
+    },
+    async execute(args, exec) {
+      const agent = exec.agent
+      if (agent !== undefined) {
+        try {
+          const policy = ctx.get('sandboxPolicy')?.resolve({ session: agent.session })
+          if (policy !== undefined && policy.mode !== 'danger-full-access') {
+            throw new Error(
+              `Git Bash 无法在 ${policy.mode} 权限下启动（Cygwin 需要命名管道，Windows 低完整性令牌会拒绝）。请先把本会话权限切换为「完全访问」(danger-full-access)。`,
+            )
+          }
+        } catch (error) {
+          if (error instanceof Error && error.message.startsWith('Git Bash 无法在')) throw error
+          onWarning?.(`无法读取沙箱策略：${String(error)}`)
+        }
+      }
+
+      const workdir = await (async () => {
+        let base = process.cwd()
+        if (agent !== undefined) {
+          try {
+            const workingDirectory = ctx.get('workingDirectory')
+            if (workingDirectory !== undefined) base = await workingDirectory.ensure(agent, exec.signal)
+          } catch (error) {
+            onWarning?.(`无法读取会话工作目录，回退到进程目录：${String(error)}`)
+          }
+        }
+        if (args.workdir === undefined) return base
+        return isAbsolute(args.workdir) ? args.workdir : resolvePath(base, args.workdir)
+      })()
+
+      const spec = executor.resolve({
+        command: args.command,
+        workdir,
+        ...args.timeoutMs === undefined ? {} : { timeoutMs: args.timeoutMs },
+        signal: exec.signal,
+      })
+      const handle = await executor.execute(spec)
+      await handle.done
+      return renderResult(await handle.result())
+    },
+  })
+}

@@ -1,0 +1,44 @@
+{
+  "name": "dsh-bash-env",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "description": "DeepSeek Harness 插件：在 Windows 上按会话或全局把终端切换到 Git Bash（MSYS2）。一个插件卡片，输入框旁提供终端选择器；全局替换会明确警告。",
+  "license": "MIT",
+  "engines": {
+    "dsh": ">=0.2.2-rc.1"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "shell.js",
+    "tool.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "AGENTS.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-commands",
+        "@deepseek-ai/dsh-api-remotes"
+      ]
+    }
+  }
+}

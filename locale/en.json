@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Terminal: Git Bash",
+    "description": "Adds a terminal selector beside the permission control. Switch one session to Git Bash, or opt into a warned global replacement. PowerShell stays untouched until the user chooses."
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "终端：Git Bash",
+    "description": "在权限选择器旁加一个终端选择器：可按会话切到 Git Bash，也可在明确警告后全局替换。用户未选择前 PowerShell 保持原样。"
+  }
+}

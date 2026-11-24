@@ -1,0 +1,150 @@
+# dsh-bash-env
+
+DeepSeek Harness 的 Windows 终端插件：在输入框「完全权限」右侧加一个**终端选择器**，
+按会话切到 **Git Bash（MSYS2）**，或明确确认后做**全局替换**。只有一个插件卡片。
+
+> ⚠️ **全局替换的代价**：所有 Agent 的 `pwsh` 都会被隐藏，依赖 PowerShell 的 Agent / 子 Agent
+> 会异常。选择器会先弹确认框，并明确写出这条警告。只想一个会话用 bash 时，选「本会话」即可。
+
+---
+
+## 一、之前为什么把 DSH 搞崩了
+
+第一版用了两条错误路线，已经删除：
+
+1. **改宿主 `ctx.shell`**：禁用 `pwsh-sandbox`、把 Git Bash 执行器挂到宿主平面。
+   patch 在运行中替换 shell 提供者，和 `sessionController` 的启动时序冲突，于是出现：
+   `active Service "sessionController" is unavailable (gateway/service-unavailable)`，会话历史加载失败。
+2. **在 Agent ctx 上再提供 `shell`**：Cordis 的普通服务查找会先命中 Host realm，
+   `tool-bash` 仍然执行 PowerShell；同时 `new LocalBashExecutor()` 直接撞上
+   `service "shell" has been registered at <SandboxPwshExecutor>`。
+
+现在的做法**完全不碰宿主 composition**：
+
+- bundle 只插入一个管理器插件；
+- 用户选 Git Bash 时，在**该 Agent 自己的 ctx** 上注册一个自定义 `bash` 工具；
+- 这个工具直接实例化官方 `LocalBashExecutor`，但把 argv 换成 Git Bash 的 `bash.exe`；
+- 执行器放在 `agent.ctx.isolate('shell')` 的独立服务域里，所以不会和宿主的 pwsh shell 冲突；
+- 所有注册随 Agent 销毁，只影响这个 Agent；全局替换只是对所有 Agent 做同一件事。
+
+因此不会再出现替换宿主 shell 导致的启动竞态，`sessionController` 也不会再不可用。
+
+---
+
+## 二、怎么用
+
+### 按会话（推荐）
+
+1. 在输入框左下角、`完全权限` 的右边找到终端选择器（显示 `PowerShell` / `Git Bash`）。
+2. 选择 **Git Bash（本会话）**。
+3. 如果当前权限不是「完全访问」，先把权限切到「完全访问」——Cygwin 在受限令牌下无法创建命名管道，Git Bash 会启动失败。
+4. 执行 `uname -s`，应输出 `MINGW64_NT-...`；`pwsh` 工具会从本会话消失。
+
+### 全局替换
+
+1. 选择 **Git Bash（全局）**。
+2. 确认弹窗会明确警告：所有 Agent 失去 pwsh，依赖 PowerShell 的 Agent / 子 Agent 会异常。
+3. 确认后，所有现存 Agent 和之后创建的 Agent 都使用 Git Bash。
+4. 随时选择 **PowerShell** 可把当前会话切回去；选择 `/terminal off` 可清空全局和会话设置。
+
+### 斜杠命令
+
+选择器底层走同一个命令，也可以直接输入：
+
+```text
+/terminal status     # 当前终端与作用域
+/terminal bash       # 仅本会话用 Git Bash
+/terminal pwsh       # 仅本会话用 PowerShell
+/terminal global     # 全局 Git Bash（有风险）
+/terminal off        # 清空全局和会话设置
+```
+
+状态保存在 `$DSH_HOME/dsh-bash-env/state.json`，重启后按会话恢复。
+
+---
+
+## 三、安装与卸载
+
+在 Web GUI 的 **Plugins → Add plugin** 填本地目录：
+
+```text
+D:\contribute\dsh-bash-env
+```
+
+或让 Agent 调用 `plugin_manager.install_bundle`，`target` 传上面的绝对路径。
+
+卸载：在插件卡片上关闭开关，或 `plugin_manager.set_bundle` / `remove_bundle`。
+不会残留宿主 patch，也不会改用户的 `cordis.patch.yml`。
+
+要求：
+
+- Windows 10/11；
+- 已安装 [Git for Windows](https://gitforwindows.org/)；
+- DSH `>= 0.2.2-rc.1`。
+
+### bash.exe 探测顺序
+
+1. 环境变量 `DSH_GIT_BASH`；
+2. `%ProgramFiles%\Git\bin\bash.exe`；
+3. `%ProgramFiles(x86)%\Git\bin\bash.exe`；
+4. `%LOCALAPPDATA%\Programs\Git\bin\bash.exe`；
+5. PATH 中有 `git.exe` 的目录 → 上一级 `bin\bash.exe`；
+6. PATH 中直接包含的 `bash.exe`（跳过 `WindowsApps`、`System32`、`SysWOW64` 的 WSL 别名）。
+
+第 5 步排在第 6 步前面，否则 `C:\Windows\System32\bash.exe`（WSL 启动器）会抢先，
+`uname -s` 会错误地输出 `Linux`。
+
+---
+
+## 四、已知限制
+
+- **没有 `run_in_background`**：这个自定义 `bash` 工具是前台执行。需要后台任务时用其它终端/Job 工具。
+- **必须完全访问**：`read-only` / `workspace-write` 下 Cygwin 无法启动；工具会直接报错并提示切换权限，不会悄悄退回无限制执行。
+- **不是沙箱**：完全访问下命令以 Harness 进程权限运行；插件不提供额外的文件隔离。
+- **全局替换是进程内全局**：切换对所有 Agent 生效，包括子 Agent；确认框会提示风险。
+- **UI 需要刷新一次**：新安装的 Client 模块要刷新页面才会出现选择器。
+
+---
+
+## 五、社区调查
+
+写之前先查了同类插件，结论是“有类似实现，但没有一个同时提供「一个卡片 + 按会话/全局二选一 + 明确警告」”：
+
+1. **[Shingwha/dsh-gitbash](https://github.com/Shingwha/dsh-gitbash)** —— 最接近。自定义 `ctx.shell` 执行器，
+   自动探测 Git for Windows，替换 PowerShell，并用 `tools.restrict({ deny: ['pwsh'] })` 移除每个 Agent 的 pwsh。
+   要求 DSH `>= 0.2.2-rc.3`；当前桌面版是 `0.2.2-rc.1`。本插件借鉴了它的路径探测和“按 Agent 移除 pwsh”思路，
+   但不再替换宿主 shell，避免启动竞态。
+2. **[bainianlaoyao/bash-on-windows](https://github.com/bainianlaoyao/bash-on-windows)**（npm `windows-bash`，[dshbase 页面](https://dshbase.com/zh/plugins/bash-on-windows/)）——
+   bundle patch 翻转宿主平面（启用 `tool-bash`、禁用 `tool-pwsh` / `pwsh-sandbox`），配派生预设；
+   Windows 默认 `danger-full-access` + 审批 `never`。它是“全局唯一”语义，没有按会话开关。
+3. **[yjjnls/dsh-opensandbox](https://github.com/yjjnls/dsh-opensandbox)** —— 把 bash 放进 OpenSandbox 执行，
+   解决隔离问题，不是“Windows 上换掉 PowerShell”。
+4. **[deepseek-harness Discussion #2051](https://github.com/deepseek-ai/deepseek-harness/discussions/2051)** ——
+   标题是“自称万物都是插件的 dsh 无法替换 pwsh”，说明 Web 表面把终端工具行交给预设挂载，
+   只改宿主平面不够。本插件绕开了这个结构：不改宿主，只在 Agent 作用域注册工具。
+
+关于 WorkBuddy：它的 Windows 桌面端确实同时有 Bash 与 PowerShell 两个工具通道，并自带/捆绑 bash 运行时
+（社区 issue 里能看到 “Bash 工具 PATH 缺失” 这类报错），不是把 PowerShell 换掉。
+本插件不捆绑 bash，直接复用系统的 Git for Windows，所以体积小、`C:\` 与 `/c/` 路径天然互通。
+
+---
+
+## 六、开发与验证
+
+```bash
+node --check index.js
+node --check shell.js
+node --check tool.js
+node --check client.js
+```
+
+本机已验证：
+
+- `uname -s` → `MINGW64_NT-10.0-22631`
+- `echo $BASH_VERSION` → `5.2.37(1)-release`
+- `cygpath` 可用，`pwd` 默认为会话工作目录 `D:\contribute\dsh-bash-env`
+- 非零退出码与 stderr 渲染正确：`[stderr] ... [exit code: 3]`
+- `workdir` 相对路径正确解析
+- 宿主 `sessionController` 保持 active，不再出现历史加载失败
+
+仍需在 GUI 里刷新页面确认选择器的实际渲染位置与确认弹窗。

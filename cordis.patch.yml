@@ -1,0 +1,12 @@
+# dsh-bash-env bundle patch
+#
+# 宿主 composition 只多一个管理器，不替换 ctx.shell、不改 pwsh 行。
+# 用户在输入框旁选择 Git Bash 后，管理器才在该 Agent 自己的 ctx 上挂：
+#   - Git Bash 执行器（Agent 作用域的 shell）
+#   - 官方 tool-bash（Agent 作用域的 bash 工具）
+#   - 对 pwsh 的 tools.restrict
+# 这些注册只影响该 Agent，并随 Agent 销毁；因此不会出现启动竞态，
+# 也不会让 sessionController 之类的宿主服务不可用。
+- insert:
+    - id: bash-env-manager
+      name: dsh-bash-env
