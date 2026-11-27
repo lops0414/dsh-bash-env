@@ -53,6 +53,7 @@ const PS_NEEDS_UTF8 = /(?:^|[^A-Za-z0-9_.-])(Get-Content|gc|cat|type|Select-Stri
 /** 包装函数的全局标记：跨插件实例识别“已经包过”，避免重复包裹导致递归。 */
 const UTF8_WRAPPER = Symbol.for('dsh-bash-env.utf8Wrapper')
 const UTF8_ORIGINAL = Symbol.for('dsh-bash-env.utf8Original')
+const STDERR_REPAIRED = Symbol.for('dsh-bash-env.stderrRepaired')
 
 function stateFile() {
   const home = process.env.DSH_HOME ?? join(homedir(), '.dsh')
@@ -356,6 +357,55 @@ export function apply(ctx) {
     return argv.includes('-Command')
   }
 
+  /**
+   * 严格 UTF-8 解码失败时退回 GBK（Windows 中文 ANSI 代码页）。
+   * PowerShell 语法错误的 stderr 就是这种“任意 preamble 都还没执行”的 GBK 文本。
+   */
+  const decodeMaybeAnsi = (bytes) => {
+    try {
+      return new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+    } catch {
+      try {
+        return new TextDecoder('gbk').decode(bytes)
+      } catch {
+        return bytes.toString('utf8')
+      }
+    }
+  }
+
+  /**
+   * 包装 subprocess 收集器的 stderr 读取：用原始字节而不是已经被 UTF-8
+   * 解码替换过的文本，避免中文语法错误变成一串 U+FFFD。
+   */
+  const repairStderrDecoding = (handle) => {
+    try {
+      const stderr = handle?.collected?.stderr
+      if (stderr === undefined || typeof stderr.readFrom !== 'function') return
+      if (stderr[STDERR_REPAIRED] === true) return
+      if (typeof stderr.snapshot !== 'function') return
+      const original = stderr.readFrom.bind(stderr)
+      stderr.readFrom = (fromByte) => {
+        const read = original(fromByte)
+        // 只有真的出现替换字符时才重解码，正常 UTF-8 输出零代价。
+        if (typeof read?.text !== 'string' || !read.text.includes('\uFFFD')) return read
+        const snapshot = stderr.snapshot()
+        const bytes = snapshot?.bytes
+        if (!Buffer.isBuffer(bytes)) return read
+        const windowStart = snapshot.totalBytes - bytes.length
+        const lossy = fromByte < windowStart
+        const slice = lossy ? bytes : bytes.subarray(Math.max(0, fromByte - windowStart))
+        return {
+          ...read,
+          text: decodeMaybeAnsi(slice),
+          lossy,
+        }
+      }
+      stderr[STDERR_REPAIRED] = true
+    } catch (error) {
+      ctx.logger.warn(`dsh-bash-env: 无法修复 stderr 解码：${String(error)}`)
+    }
+  }
+
   let warnedNoSubprocess = false
   let installedSpawnService
   let installedSpawnWrapper
@@ -373,7 +423,9 @@ export function apply(ctx) {
 
     const wrapper = function spawnWithUtf8Defaults(spec) {
       const inner = wrapper[UTF8_ORIGINAL]
-      if (shared.pwshUtf8 === true && isPwshArgv(spec?.argv)) {
+      const isPwsh = isPwshArgv(spec?.argv)
+      let effective = spec
+      if (shared.pwshUtf8 === true && isPwsh) {
         const index = spec.argv.indexOf('-Command') + 1
         const payload = spec.argv[index]
         if (
@@ -385,10 +437,15 @@ export function apply(ctx) {
           const argv = spec.argv.slice()
           // 拼在同一行，PowerShell 的错误行号不会因此偏移。
           argv[index] = PS_UTF8_PREAMBLE + payload
-          return inner.call(this, { ...spec, argv })
+          effective = { ...spec, argv }
         }
       }
-      return inner.call(this, spec)
+      const handle = inner.call(this, effective)
+      // 解析错误（语法错误）发生在任何 preamble 执行之前，此时 PowerShell 仍用
+      // 系统 ANSI 代码页写 stderr，收集器按 UTF-8 解码就会变成乱码。这里在读取层
+      // 兜底：原始字节不是合法 UTF-8 时按 GBK 解码，再以 UTF-8 交出去。
+      if (shared.pwshUtf8 === true && isPwsh) repairStderrDecoding(handle)
+      return handle
     }
     wrapper[UTF8_WRAPPER] = true
     wrapper[UTF8_ORIGINAL] = subprocess.spawn

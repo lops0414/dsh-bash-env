@@ -215,6 +215,31 @@ job/registered label: "Get-Content -TotalCount 4 'locale\\zh.json'"
 - 这是本插件对原生 `pwsh` 工具的增强，不是 DSH 自带行为。
 - 若界面里还看到 `$env:XXX='1'` 之类前缀，那是别的插件（例如 dsh-view-remote）自己改工具参数造成的，与本插件无关。
 
+#### 语法错误的乱码（stderr）
+
+即使注入正常，**语法错误**的报错仍然是乱码，例如：
+
+```text
+[stderr]
+if ( if ȱ
+    + CategoryInfo          : ParserError: (:) [], ParentContainsErrorRecordException
+    + FullyQualifiedErrorId : IfStatementMissingCondition
+```
+
+原因是 PowerShell 会先解析整条 `-Command` 脚本，解析失败时任何 preamble（包括 DSH 自己那段 `[Console]::OutputEncoding`）都还没执行，宿主仍按系统 ANSI 代码页（936）写 stderr；收集器用 UTF-8 解码这些 GBK 字节，就出现 ``。
+
+修复放在**读取层**：`subprocess.spawn` 返回的 handle 上，给 stderr 收集器换一个读取实现——先用原始字节做严格 UTF-8 解码，失败就按 GBK 解码再以 UTF-8 交付；正常 UTF-8 输出（不含替换字符）保持零开销原样返回。
+
+实测：
+
+```text
+开关开: if (  →  “if (”后面的 if 语句中缺少条件。      （可读）
+开关关: if (  →  if ( if ȱ        （乱码，与 DSH 原生行为一致）
+后台任务里同样生效：job_output 读到的 stderr 也是可读中文
+```
+
+运行时错误（`Get-Item` 路径不存在、`throw '中文错误'`）本来就是 preamble 执行之后的 UTF-8 输出，不受影响。退出码语义也没有变化（`cmd /c exit 5` 之后 `$LASTEXITCODE=5`，`exit 3` 仍是 `[exit code: 3]`）。
+
 ### 3. 结论
 
 | 路径 | 中文输出 | 来源 |
@@ -222,6 +247,7 @@ job/registered label: "Get-Content -TotalCount 4 'locale\\zh.json'"
 | 输入框选 **Git Bash** → 本插件 `bash` 工具 | UTF-8 | 本插件的 `chcp 65001` + locale |
 | 输入框选 **PowerShell** → 原生 `pwsh` 的 `Write-Output` | UTF-8 | DSH 自带的 `ENCODING_PREAMBLE` |
 | 输入框选 **PowerShell** → 原生 `pwsh` 的 `Get-Content` 读 UTF-8 文件 | UTF-8 | 本插件的 `subprocess.spawn` argv 注入 + 设置开关 |
+| 输入框选 **PowerShell** → 语法错误（ParserError）的 stderr | UTF-8 | 本插件的 stderr 读取层 GBK 回退 |
 | 在 `bash` 工具里再调用 `powershell.exe` / `cmd.exe` / `python` | UTF-8 | 本插件的 `chcp 65001` + locale |
 
 > 旧截图里出现 `Linux`、`bash 5.1.16` 和乱码，那是第一版误把 `C:\Windows\System32\bash.exe`（WSL 启动器）当成 Git Bash 的旧结果。
