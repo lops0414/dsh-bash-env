@@ -172,7 +172,7 @@ Get-Content -TotalCount 4 README.md          → 乱码（5.1 默认按 ANSI 读
 Get-Content -Encoding UTF8 -TotalCount 4 ... → 正常
 ```
 
-所以本插件在 `tools/pre-execute` 阶段给原生 `pwsh` 工具的命令注入：
+所以本插件在**进程参数层**（`ctx.subprocess.spawn` 的 argv）给命令注入：
 
 ```powershell
 $PSDefaultParameterValues['Get-Content:Encoding']='utf8';
@@ -182,9 +182,38 @@ $PSDefaultParameterValues['Import-Csv:Encoding']='utf8';
 
 然后才是原命令。实测同一个 `Get-Content -TotalCount 4 README.md` 已经输出正确中文，不需要模型自己记得加 `-Encoding UTF8`。
 
-- 设置页有开关「修复 PowerShell 5.1 文件读取编码」，默认开启；如果你的文件确实是 ANSI/GBK，可以关掉。
-- PowerShell 7 默认 UTF-8，加这组默认参数也无害。
+#### 为什么注入在进程参数层，而不是工具参数
+
+早期实现在 `tools/pre-execute` 里原地改 `exec.arguments.command`，结果把 preamble 写进了：
+
+- `job/registered` 的 `label` → 后台任务面板显示 `$PSDefaultParameterValues[...]` 噪音；
+- 工具卡片的命令标题（presentation 读的是同一份参数）。
+
+会话日志里的 `tool/call` 参数虽然是模型原文，但 job label 是开始执行时从参数快照的，所以“执行完再还原参数”也救不回来。
+
+现在改为在 `ctx.subprocess.spawn(spec)` 上重写 argv 里 `-Command` 的载荷：
+
+```text
+tool/call arguments : {"command":"Get-Content -TotalCount 4 'locale\\zh.json'", ...}
+job/registered label: "Get-Content -TotalCount 4 'locale\\zh.json'"
+实际 argv           : ... -Command "<官方编码 preamble><本插件 UTF-8 preamble><原命令>"
+输出                : 正确中文
+```
+
+即 **执行带、显示不带**：模型写的命令、工具卡片、后台任务标题、会话日志全部保持原样。
+
+> 中途试过包装 `ctx.shell.resolve`，问题是该服务是代理对象，包装在不同热重载代次之间会被旧实例撤掉/叠加，还会出现注入时有时无、甚至自递归栈溢出。`subprocess.spawn` 是最终执行边界，只有一层，不存在这个问题。
+
+其它说明：
+
+- 只改写 argv[0] 是 `powershell.exe` / `pwsh.exe` 且带 `-Command` 的进程；别的进程（bash、node、git）一律不动。
+- 只对含 `Get-Content|gc|cat|type|Select-String|sls|Import-Csv|ipcsv` 的命令注入，`go test`、`git status` 这类命令完全不带 preamble。
+- 语句用 `; ` 拼在同一行，PowerShell 错误行号不会偏移。
+- 设置页开关「修复 PowerShell 5.1 文件读取编码」默认开启，开关状态放在进程级共享对象里，保存后**立即生效**（不必重启插件）。
+- 本机实测：这个 5.1 构建（5.1.22621.6133）对**未指定** `-Encoding` 的 `Get-Content` 已经按 UTF-8 读取，所以关掉开关时普通读取也不一定复现乱码；但显式 `-Encoding Default` 仍会按 GBK 解码而乱码。注入的作用是让行为不依赖构建版本，并且覆盖别名 `gc/cat/type/sls/ipcsv`。
+- PowerShell 7 默认 UTF-8，注入也无害。
 - 这是本插件对原生 `pwsh` 工具的增强，不是 DSH 自带行为。
+- 若界面里还看到 `$env:XXX='1'` 之类前缀，那是别的插件（例如 dsh-view-remote）自己改工具参数造成的，与本插件无关。
 
 ### 3. 结论
 
@@ -192,7 +221,7 @@ $PSDefaultParameterValues['Import-Csv:Encoding']='utf8';
 |---|---|---|
 | 输入框选 **Git Bash** → 本插件 `bash` 工具 | UTF-8 | 本插件的 `chcp 65001` + locale |
 | 输入框选 **PowerShell** → 原生 `pwsh` 的 `Write-Output` | UTF-8 | DSH 自带的 `ENCODING_PREAMBLE` |
-| 输入框选 **PowerShell** → 原生 `pwsh` 的 `Get-Content` 读 UTF-8 文件 | UTF-8 | 本插件的 `tools/pre-execute` + 设置开关 |
+| 输入框选 **PowerShell** → 原生 `pwsh` 的 `Get-Content` 读 UTF-8 文件 | UTF-8 | 本插件的 `subprocess.spawn` argv 注入 + 设置开关 |
 | 在 `bash` 工具里再调用 `powershell.exe` / `cmd.exe` / `python` | UTF-8 | 本插件的 `chcp 65001` + locale |
 
 > 旧截图里出现 `Linux`、`bash 5.1.16` 和乱码，那是第一版误把 `C:\Windows\System32\bash.exe`（WSL 启动器）当成 Git Bash 的旧结果。
@@ -254,7 +283,10 @@ node --check client.js
 - 托管环境变量可用：`DSH_SESSION_ID` / `DSH_HOME` / `DSH_PROFILE` / `DSH_SHELL`
 - 本插件 `bash` 工具内：`powershell.exe` / `cmd.exe` / `python` 的中文输出均为 UTF-8
 - 原生 `pwsh` 工具：`Write-Output '中文来自原生 pwsh 工具'` 正常，`[Console]::OutputEncoding` 与 `$OutputEncoding` 均为 `utf-8`
-- 原生 `pwsh` 工具：`Get-Content -TotalCount 4 README.md` 输出正确中文（`tools/pre-execute` 注入默认 UTF-8；关闭设置开关会复现 5.1 的 ANSI 乱码）
+- 原生 `pwsh` 工具：`Get-Content -TotalCount 4 locale\zh.json`（不带 `-Encoding`）输出正确中文
+- 原生 `pwsh` 工具：`[Environment]::CommandLine` 含本插件 preamble（开关开启时），开关关闭后不含
+- 显示层干净：同一调用的 `tool/call` 参数与 `job/registered` label 都只有模型原始命令，无 preamble
+- 设置开关即时生效（进程级共享状态，无需重启插件）
 - 选择器状态路由可用：`GET /plugins/dsh-bash-env/terminal-state?session=<id>` 返回 `{"mode":"bash","scope":"session"}`
 - 设置读写可用：`GET/POST /plugins/dsh-bash-env/settings`
 - 路径检测可用：`GET /plugins/dsh-bash-env/detect?path=<abs bash.exe>` 返回 `{"ok":true,"path":"D:\\Apps\\Git\\bin\\bash.exe"}`
@@ -263,3 +295,16 @@ node --check client.js
 - 宿主 `sessionController` 保持 active，不再出现历史加载失败
 
 仍需在 GUI 里刷新页面确认选择器/设置页的实际渲染位置。
+
+### 诊断脚本
+
+`tools/` 下有几个只用于本地排查的脚本（不包含在发布包里）：
+
+```bash
+node tools/read-session-log.mjs <session.v4.jsonl.zstd> [needle]
+node tools/list-session-events.mjs <session.v4.jsonl.zstd>
+node tools/dump-tool-calls.mjs <session.v4.jsonl.zstd> pwsh 3
+node tools/dump-jobs.mjs <session.v4.jsonl.zstd>
+```
+
+用来确认「工具参数 / job label 是否被注入污染」这类显示层问题。

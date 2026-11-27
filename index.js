@@ -34,14 +34,25 @@ const BASH_RULE = [
 ].join('\n')
 
 /**
- * Windows PowerShell 5.1 的 Get-Content 默认按 ANSI/OEM 读取文件，
- * 读 UTF-8 中文文件会乱码。原生 pwsh 工具的命令在 pre-execute 阶段
- * 统一加上这组默认参数；PowerShell 7 本身默认 UTF-8，加前缀也无害。
+ * Windows PowerShell 5.1 的 Get-Content / Select-String / Import-Csv 默认按
+ * ANSI/OEM 读取文件，读 UTF-8 中文文件会乱码。PowerShell 7 本身默认 UTF-8，
+ * 加上这些默认参数也无害。
+ *
+ * 注入点是 `ctx.shell.resolve(request)`：只改传给执行器的 spec.command，
+ * 不碰工具参数 `args.command`。因此工具卡片、job label、会话日志里显示的
+ * 永远是模型写的原始命令，看不到这段 preamble。
  */
 const PS_UTF8_PREAMBLE =
   "$PSDefaultParameterValues['Get-Content:Encoding']='utf8'; " +
   "$PSDefaultParameterValues['Select-String:Encoding']='utf8'; " +
   "$PSDefaultParameterValues['Import-Csv:Encoding']='utf8'; "
+
+/** 只在命令确实用到受影响的 cmdlet（含别名）时才注入，避免给每条命令加无用语句。 */
+const PS_NEEDS_UTF8 = /(?:^|[^A-Za-z0-9_.-])(Get-Content|gc|cat|type|Select-String|sls|Import-Csv|ipcsv)(?![A-Za-z0-9_-])/i
+
+/** 包装函数的全局标记：跨插件实例识别“已经包过”，避免重复包裹导致递归。 */
+const UTF8_WRAPPER = Symbol.for('dsh-bash-env.utf8Wrapper')
+const UTF8_ORIGINAL = Symbol.for('dsh-bash-env.utf8Original')
 
 function stateFile() {
   const home = process.env.DSH_HOME ?? join(homedir(), '.dsh')
@@ -86,6 +97,19 @@ function idOf(agent) {
 }
 
 /**
+ * 进程内共享的执行器开关。
+ *
+ * 插件热重载可能短暂存在两个实例：设置页由其中一个实例处理，执行器包装在另一个
+ * 实例上。把开关放在 globalThis，可保证“保存设置”立即对所有实例生效，不必等重载。
+ */
+const SHARED_KEY = Symbol.for('dsh-bash-env.shared')
+function sharedSettings(seed) {
+  if (globalThis[SHARED_KEY] === undefined) globalThis[SHARED_KEY] = { pwshUtf8: seed ?? true }
+  if (seed !== undefined) globalThis[SHARED_KEY].pwshUtf8 = seed
+  return globalThis[SHARED_KEY]
+}
+
+/**
  * 会话级 / 全局终端选择器。
  * - `bash` / `pwsh`：只改当前会话（覆盖全局）。
  * - `global`：所有 Agent 用 Git Bash，并清空会话覆盖。
@@ -97,6 +121,7 @@ export const name = 'dsh-bash-env'
 
 export function apply(ctx) {
   const state = loadState()
+  const shared = sharedSettings(state.pwshUtf8)
   /** @type {Map<object, { mode?: 'bash'|'pwsh', toolDefinition?: object, toolDispose?: () => void, restriction?: () => void, section?: () => void, busy?: boolean }>} */
   const records = new Map()
   let basePromise
@@ -319,32 +344,87 @@ export function apply(ctx) {
     }),
   )
 
-  // Windows PowerShell 5.1 的 Get-Content 默认按 ANSI 读取 UTF-8 文件，
-  // 在原生 pwsh 工具真正 dispatch 前统一注入 UTF-8 默认参数。
-  ctx.effect(() =>
-    ctx.on('tools/pre-execute', (exec, next) => {
-      try {
-        if (state.pwshUtf8 && (exec?.name === 'pwsh' || exec?.name === 'powershell')) {
-          const args = exec.arguments
-          const command = args?.command
-          if (
-            typeof command === 'string' &&
-            !command.includes("$PSDefaultParameterValues['Get-Content:Encoding']")
-          ) {
-            const updated = { ...args, command: PS_UTF8_PREAMBLE + command }
-            try {
-              exec.arguments = updated
-            } catch {
-              args.command = updated.command
-            }
-          }
-        }
-      } catch (error) {
-        ctx.logger.warn(`dsh-bash-env: 无法为 pwsh 注入 UTF-8 默认参数：${String(error)}`)
+  // Windows PowerShell 5.1 的 Get-Content / Select-String / Import-Csv 默认按
+  // ANSI 读取 UTF-8 文件。注入点选在 subprocess.spawn 的 argv 上：
+  //   - 工具参数、job label、会话日志、工具卡片始终是模型写的原始命令；
+  //   - 官方执行器已经先拼好自己的 console 编码 preamble，我们再补文件读取默认值。
+  // 这条路径同时覆盖前台、后台与沙箱受限模式（都最终经过 ctx.subprocess.spawn）。
+  const isPwshArgv = (argv) => {
+    if (!Array.isArray(argv) || argv.length < 2) return false
+    const exe = String(argv[0] ?? '').toLowerCase()
+    if (!/(^|[\\/])(powershell|pwsh)\.exe$/.test(exe)) return false
+    return argv.includes('-Command')
+  }
+
+  let warnedNoSubprocess = false
+  let installedSpawnService
+  let installedSpawnWrapper
+
+  const installUtf8SpawnWrapper = () => {
+    const subprocess = ctx.get('subprocess')
+    if (subprocess === undefined || typeof subprocess.spawn !== 'function') {
+      if (!warnedNoSubprocess) {
+        warnedNoSubprocess = true
+        ctx.logger.warn('dsh-bash-env: 没有找到 ctx.subprocess.spawn，PowerShell 5.1 的 UTF-8 修复不会生效。')
       }
-      return typeof next === 'function' ? next() : undefined
-    }),
-  )
+      return
+    }
+    if (subprocess.spawn?.[UTF8_WRAPPER] === true) return
+
+    const wrapper = function spawnWithUtf8Defaults(spec) {
+      const inner = wrapper[UTF8_ORIGINAL]
+      if (shared.pwshUtf8 === true && isPwshArgv(spec?.argv)) {
+        const index = spec.argv.indexOf('-Command') + 1
+        const payload = spec.argv[index]
+        if (
+          typeof payload === 'string' &&
+          payload.length > 0 &&
+          !payload.includes("$PSDefaultParameterValues['Get-Content:Encoding']") &&
+          PS_NEEDS_UTF8.test(payload)
+        ) {
+          const argv = spec.argv.slice()
+          // 拼在同一行，PowerShell 的错误行号不会因此偏移。
+          argv[index] = PS_UTF8_PREAMBLE + payload
+          return inner.call(this, { ...spec, argv })
+        }
+      }
+      return inner.call(this, spec)
+    }
+    wrapper[UTF8_WRAPPER] = true
+    wrapper[UTF8_ORIGINAL] = subprocess.spawn
+    subprocess.spawn = wrapper
+    if (subprocess.spawn?.[UTF8_WRAPPER] !== true) {
+      ctx.logger.warn('dsh-bash-env: 无法包装 ctx.subprocess.spawn，PowerShell 5.1 的 UTF-8 修复可能不生效。')
+      return
+    }
+    installedSpawnService = subprocess
+    installedSpawnWrapper = wrapper
+  }
+
+  ctx.effect(() => {
+    // 旧版本把包装挂在 ctx.shell.resolve 上；迁移到 subprocess 层后先清掉，
+    // 否则它会带着过期的开关状态继续注入。
+    const shell = ctx.get('shell')
+    if (shell !== undefined && Object.prototype.hasOwnProperty.call(shell, 'resolve')) {
+      try {
+        delete shell.resolve
+        ctx.logger.warn('dsh-bash-env: 已移除旧版本遗留在 ctx.shell.resolve 上的包装。')
+      } catch (error) {
+        ctx.logger.warn(`dsh-bash-env: 无法移除遗留的 ctx.shell.resolve 包装：${String(error)}`)
+      }
+    }
+    installUtf8SpawnWrapper()
+    const disposers = [
+      ctx.on('app-boot/config-reload', () => installUtf8SpawnWrapper()),
+      ctx.on('tools/change', () => installUtf8SpawnWrapper()),
+    ]
+    return () => {
+      for (const dispose of disposers) dispose()
+      if (installedSpawnService === undefined) return
+      if (installedSpawnService.spawn?.[UTF8_WRAPPER] !== true) return
+      installedSpawnService.spawn = installedSpawnWrapper[UTF8_ORIGINAL]
+    }
+  })
 
   // 双保险：restrict 负责“看不到”，guard 负责“就算调用也拒绝”。
   ctx.effect(() =>
@@ -500,6 +580,7 @@ export function apply(ctx) {
     state.bashPath = bashPath
     state.timeoutMs = timeoutMs
     state.pwshUtf8 = pwshUtf8
+    shared.pwshUtf8 = pwshUtf8
     if (turningGlobalOn) state.sessions = {}
     save()
 
