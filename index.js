@@ -219,12 +219,24 @@ const BASH_ENV_HANDSHAKE = '__DSH_BASH_ENV__'
  */
 let wslReadySubscribed = false
 
+/**
+ * dsh-wsl-shift 的 ready 代数。
+ *
+ * 对方热重载会换端口/token，甚至换掉执行器实现（例如把脚本从 argv 改走 stdin）。
+ * 我这边缓存过它的工具定义，光靠“模式没变”不会重建，于是会一直用旧实现。
+ * 每次 ready 回调递增一次，对账时发现代数不一致就重新 createTool。
+ */
+let wslGeneration = 0
+
 function subscribeWslReady(callback) {
   if (wslReadySubscribed) return
   const api = globalThis.__DSH_WSL_SHIFT__
   if (typeof api?.onReady !== 'function') return
   try {
-    api.onReady(callback)
+    api.onReady((status) => {
+      wslGeneration += 1
+      callback(status)
+    })
     wslReadySubscribed = true
   } catch {
     // 对方拒绝订阅时下次对账再试。
@@ -280,7 +292,7 @@ export const name = 'dsh-bash-env'
 export function apply(ctx) {
   const state = loadState()
   const shared = sharedSettings(state.pwshUtf8)
-  /** @type {Map<object, { mode?: 'bash'|'pwsh'|'wsl', toolMode?: 'bash'|'wsl', toolDefinition?: object, toolDispose?: () => void, restriction?: () => void, section?: () => void, pwshSection?: () => void, conflict?: boolean, busy?: boolean }>} */
+  /** @type {Map<object, { mode?: 'bash'|'pwsh'|'wsl', toolMode?: 'bash'|'wsl', wslGeneration?: number, toolDefinition?: object, toolDispose?: () => void, restriction?: () => void, section?: () => void, pwshSection?: () => void, conflict?: boolean, busy?: boolean }>} */
   const records = new Map()
   let basePromise
   let defineToolPromise
@@ -558,6 +570,7 @@ export function apply(ctx) {
     const definition = await api.createTool({ ctx: isolated, agent })
     record.toolDefinition = definition
     record.toolMode = 'wsl'
+    record.wslGeneration = wslGeneration
     // WSL 模式下 `bash` 本来就该存在：如果对方已自己注册（独立模式），
     // 就直接用它的，本插件不再重复注册，也不报错。
     registerOwnTool(agent, record, definition, sessionId)
@@ -666,6 +679,25 @@ export function apply(ctx) {
           record.busy = false
         }
       }
+      // wsl 模式下对方热重载过（ready 代数变了）：重建工具定义，
+      // 否则会一直用旧执行器（例如它把脚本从 argv 改走 stdin 之后）。
+      if (desired === 'wsl' && record.mode === 'wsl' && record.wslGeneration !== wslGeneration && wslStatus().ready === true) {
+        record.busy = true
+        try {
+          unmountBash(record)
+          await mountWsl(agent, record)
+          ctx.logger.warn(`dsh-bash-env: dsh-wsl-shift 已重载，会话 ${sessionId} 的 WSL 执行器已重建。`)
+        } catch (error) {
+          ctx.logger.warn(`dsh-bash-env: 重建 WSL 执行器失败，已降级 PowerShell（会话 ${sessionId}）：${String(error)}`)
+          record.mode = 'pwsh'
+          record.toolDefinition = undefined
+          record.toolMode = undefined
+          ensurePwshVisible(agent)
+          ensurePwshRule(agent, record)
+        } finally {
+          record.busy = false
+        }
+      }
       // WSL 运行时中途失效：降级为 PowerShell，保留会话选择以便恢复。
       if (desired === 'wsl' && wslStatus().ready !== true && record.mode === 'wsl') {
         unmountBash(record)
@@ -686,7 +718,11 @@ export function apply(ctx) {
           await mountWsl(agent, record)
         } catch (error) {
           // WSL 未就绪：降级为 PowerShell，保留会话里选择的 wsl，等它就绪后再切回来。
-          ctx.logger.warn(`dsh-bash-env: WSL 模式不可用，已降级为 PowerShell：${String(error)}`)
+          // 注意：这里绝不退回本插件自己的实现——那会绕过 dsh-wsl-shift 的文件加速 hook，
+          // 看起来能用，实际全是慢路径，而且是另一种行为。宁可先不可用、明确降级。
+          ctx.logger.warn(
+            `dsh-bash-env: WSL 模式不可用，已降级为 PowerShell（会话选择仍保留为 wsl，待其就绪自动切回）：${String(error)}`,
+          )
           record.mode = 'pwsh'
           record.toolDefinition = undefined
           record.toolMode = undefined
@@ -739,6 +775,10 @@ export function apply(ctx) {
       reconcileTimer = undefined
       if (reconciling) return
       reconciling = true
+      // 对方可能在本插件之后才加载：每次对账都试一次订阅（幂等）。
+      subscribeWslReady(() => {
+        if (Object.values(state.sessions).includes('wsl') || state.defaultMode === 'wsl') scheduleReconcile()
+      })
       void applyAll()
         .catch((error) => ctx.logger.warn(`dsh-bash-env: 终端状态对账失败：${String(error)}`))
         .finally(() => {
