@@ -397,6 +397,70 @@ Git Bash 与 PowerShell 两种模式都验证通过。
 
 ---
 
+## 四、与 dsh-wsl-shift 联动（WSL 终端）
+
+[dsh-wsl-shift](https://gitlab.com/xiaoyi19722006/dsh-wsl-shift) 提供「命令在 WSL 里跑」的执行器。两个插件都想要 `bash` 这个名字，因此约定分工：**本插件负责终端路由与选择器，WSL 只是选择器里的一个选项。**
+
+### 选择器
+
+| 模式 | 工具目录 | 命令实际执行在 |
+|---|---|---|
+| PowerShell | `pwsh` | Windows PowerShell |
+| Git Bash | `bash`（本插件注册） | Git Bash / MSYS2 |
+| WSL | `bash`（dsh-wsl-shift 提供的定义） | WSL 发行版内 |
+
+WSL 选项**仅在 `dsh-wsl-shift` 就绪时出现**，标签带发行版名（例如 `WSL Ubuntu-26.04`）；就绪状态由 `/plugins/dsh-bash-env/terminal-state` 的 `wsl` 字段驱动，异步就绪也会自动刷新。
+
+### 握手
+
+本插件启用时发布：
+
+```js
+globalThis.__DSH_BASH_ENV__ = {
+  api: 1,
+  active: true,        // 停用/卸载时置 false，对象保留
+  version: '2.1.0',
+  ownsTerminal: true,
+  modes: ['pwsh', 'bash', 'wsl'],
+}
+```
+
+对方读到 `active === true` 就不自己注册 `bash`，只提供 `createTool` 能力；本插件在选中 `wsl` 时调用 `api.createTool({ ctx, agent })` 拿到工具定义并注册，生命周期与其他模式统一。
+
+### 降级
+
+- 选 `wsl` 但对方未就绪 → 降级为 PowerShell，**保留**会话选择，等它 ready 后自动切回；
+- `wsl` 模式运行中对方掉线 → 同样降级，下次对账重试；
+- 未安装 / 未启用时 `/terminal wsl` 给出可操作提示，不静默失败。
+
+### 已知冲突：同名 `bash`
+
+如果 dsh-wsl-shift 处于**独立模式**（自己注册了 `bash`），本插件注册同名工具会撞上宿主的：
+
+```text
+Error: tool "bash" is already registered in this scope
+```
+
+症状很难察觉——选了 Git Bash，`bash` 跑的却是 WSL。本插件把这种撞名转成明确告警，并在 `/plugins/dsh-bash-env/agents` 里用 `conflict: true` 标出来：
+
+```json
+{"sessionId":"session-…","mode":"bash","conflict":true,"visible":{"bash":true,"pwsh":false}}
+```
+
+处理办法：重载或重启 dsh-wsl-shift，让它读到握手后退出独立模式。
+
+### 实测（同一会话往返）
+
+```text
+wsl  → visible {bash:true, pwsh:false}   bash 工具: uname -s = Linux, pwd = /mnt/d/contribute/dsh-bash-env
+bash → visible {bash:true, pwsh:false}   （冲突时是 WSL 在跑，见上）
+pwsh → visible {bash:true, pwsh:true}    （对方 bash 仍在时；本插件不做改名以外的干预）
+```
+
+> 排障提醒：在 WSL 模式下用 `curl` 访问 `127.0.0.1:<DSH 端口>` 会得到 `Empty reply from server`，从 Windows 侧请求则正常返回 200。别把它误判成宿主挂了。
+
+---
+
 ## 五、已知限制
 
 - **后台任务走 `ctx.jobs`**：需要组合里有 `ctx.jobs` 与 `job_output` / `job_list` / `job_kill`；缺少时 `run_in_background` 会明确报错。

@@ -16,9 +16,10 @@ window.__ModuleLoader__.load({
 
     const zh = {
       'select.aria': '选择当前会话的终端',
-      'select.title': '终端：PowerShell 或 Git Bash',
+      'select.title': '终端：PowerShell、Git Bash 或 WSL',
       'mode.pwsh': 'PowerShell',
       'mode.bashSession': 'Git Bash',
+      'mode.wsl': 'WSL',
       'mode.bashGlobal': 'Git Bash（全局）',
       'confirm.title': '确认全局替换？',
       'confirm.global':
@@ -54,9 +55,10 @@ window.__ModuleLoader__.load({
     }
     const en = {
       'select.aria': 'Choose the terminal for this session',
-      'select.title': 'Terminal: PowerShell or Git Bash',
+      'select.title': 'Terminal: PowerShell, Git Bash, or WSL',
       'mode.pwsh': 'PowerShell',
       'mode.bashSession': 'Git Bash',
+      'mode.wsl': 'WSL',
       'mode.bashGlobal': 'Git Bash (global)',
       'confirm.title': 'Enable global replacement?',
       'confirm.global':
@@ -164,7 +166,7 @@ window.__ModuleLoader__.load({
     }
 
     function parseStatus(text) {
-      const match = /mode=(pwsh|bash)\s+scope=(session|global|default)/.exec(text ?? '')
+      const match = /mode=(pwsh|bash|wsl)\s+scope=(session|global|default)/.exec(text ?? '')
       return match === null ? null : { mode: match[1], scope: match[2] }
     }
 
@@ -185,8 +187,14 @@ window.__ModuleLoader__.load({
         )
         if (!response.ok) return { ok: false, error: `HTTP ${response.status}` }
         const data = await response.json()
-        if (data?.mode !== 'bash' && data?.mode !== 'pwsh') return { ok: false, error: 'invalid terminal state' }
-        return { ok: true, text: `mode=${data.mode} scope=${data.scope}` }
+        if (data?.mode !== 'bash' && data?.mode !== 'pwsh' && data?.mode !== 'wsl') {
+          return { ok: false, error: 'invalid terminal state' }
+        }
+        return {
+          ok: true,
+          text: `mode=${data.mode} scope=${data.scope}`,
+          wsl: data.wsl ?? { present: false, ready: false, distro: null },
+        }
       } catch (failure) {
         return { ok: false, error: String(failure) }
       }
@@ -239,9 +247,22 @@ window.__ModuleLoader__.load({
     const CheckGlyph = () => svg({ width: 14, height: 14, strokeWidth: 1.5 }, h('path', { d: 'M3.5 8.5l3 3 6-6' }))
 
     const OPTIONS = [
-      { key: 'pwsh', label: 'mode.pwsh', icon: PowerShellGlyph },
-      { key: 'bash', label: 'mode.bashSession', icon: TerminalGlyph },
+      { key: 'pwsh', label: 'mode.pwsh', icon: PowerShellGlyph, requiresWsl: false },
+      { key: 'bash', label: 'mode.bashSession', icon: TerminalGlyph, requiresWsl: false },
+      { key: 'wsl', label: 'mode.wsl', icon: GlobeGlyph, requiresWsl: true },
     ]
+
+    /** 只有 dsh-wsl-shift 就绪时才显示 WSL 选项。 */
+    function visibleOptions(wsl) {
+      return OPTIONS.filter((option) => option.requiresWsl !== true || wsl?.ready === true)
+    }
+
+    /** 选项标签：WSL 带上发行版名，例如「WSL Ubuntu-26.04」。 */
+    function optionLabel(t, option, wsl) {
+      const base = t(option.label)
+      if (option.key !== 'wsl') return base
+      return wsl?.distro === undefined || wsl.distro === null ? base : `${base} ${wsl.distro}`
+    }
 
     function Floating({ children }) {
       if (children === null || children === undefined) return null
@@ -250,6 +271,7 @@ window.__ModuleLoader__.load({
 
     function TerminalSelect({ t, terminal }) {
       const [mode, setMode] = React.useState(null)
+      const [wsl, setWsl] = React.useState({ present: false, ready: false, distro: null })
       const [busy, setBusy] = React.useState(false)
       const [error, setError] = React.useState('')
       const [open, setOpen] = React.useState(false)
@@ -272,6 +294,7 @@ window.__ModuleLoader__.load({
             if (parsed !== null) {
               setMode(parsed.mode)
             }
+            if (result.wsl !== undefined) setWsl(result.wsl)
           })
           .catch((failure) => {
             if (alive) {
@@ -362,6 +385,13 @@ window.__ModuleLoader__.load({
           if (parsed !== null) {
             setMode(parsed.mode)
           }
+          // 切换成功后刷新一次 WSL 就绪状态：可能出现「选 wsl 时它恰好未就绪」的降级。
+          const refreshed = await terminal.status()
+          if (refreshed.ok) {
+            const after = parseStatus(refreshed.text)
+            if (after !== null) setMode(after.mode)
+            if (refreshed.wsl !== undefined) setWsl(refreshed.wsl)
+          }
         } catch (failure) {
           setError(String(failure))
         } finally {
@@ -369,9 +399,11 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const value = mode === 'bash' ? 'bash' : 'pwsh'
+      const options = visibleOptions(wsl)
+      // 当前模式若不在可选列表里（例如 wsl 运行时掉线），退回第一个选项，避免下拉显示空白。
+      const value = options.some((option) => option.key === mode) ? mode : options[0].key
       const current = OPTIONS.find((option) => option.key === value) ?? OPTIONS[0]
-      const label = t(current.label)
+      const label = optionLabel(t, current, wsl)
 
       const choose = (key) => {
         setOpen(false)
@@ -409,7 +441,7 @@ window.__ModuleLoader__.load({
                 'aria-label': t('menu.label'),
                 style: { left: `${position.left}px`, bottom: `${position.bottom}px` },
               },
-              ...OPTIONS.map((option) =>
+              ...options.map((option) =>
                 h(
                   'button',
                   {
@@ -421,7 +453,7 @@ window.__ModuleLoader__.load({
                     onClick: () => choose(option.key),
                   },
                   h('span', { className: 'dbe-item-icon' }, h(option.icon, {})),
-                  h('span', { className: 'dbe-item-label' }, t(option.label)),
+                  h('span', { className: 'dbe-item-label' }, optionLabel(t, option, wsl)),
                   option.key === value ? h('span', { className: 'dbe-check' }, h(CheckGlyph, {})) : null,
                 ),
               ),
@@ -553,6 +585,15 @@ window.__ModuleLoader__.load({
             },
             h('option', { value: 'pwsh' }, t('mode.pwsh')),
             h('option', { value: 'bash' }, t('mode.bashSession')),
+            settings.wsl?.ready === true
+              ? h(
+                  'option',
+                  { value: 'wsl' },
+                  settings.wsl.distro === null || settings.wsl.distro === undefined
+                    ? t('mode.wsl')
+                    : `${t('mode.wsl')} ${settings.wsl.distro}`,
+                )
+              : null,
           ),
         ),
         row(

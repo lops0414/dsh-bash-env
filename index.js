@@ -46,6 +46,15 @@ const PWSH_RULE = [
   '- 如果 `pwsh` 调用返回“未知工具”，说明本会话的工具目录还没刷新：请如实告知用户，让用户重新发起一轮或新开会话，不要反复尝试 `bash`。',
 ].join('\n')
 
+/** WSL 模式：命令在 Linux 里跑，文件工具仍用 Windows 路径。 */
+const WSL_RULE = [
+  '## Shell: WSL (Linux)',
+  '- 当前会话的 `bash` 工具运行在 WSL Linux 里，不是 Git Bash，也不是 Windows PowerShell；`pwsh` 不可用。',
+  '- 路径是 Linux 形式：会话工作区映射到 `/mnt/<盘符>/...`，例如 `C:\\a\\b` → `/mnt/c/a/b`；需要转换时用 `wslpath -w` / `wslpath -u`。',
+  '- `read` / `write` / `edit` / `glob` / `grep` 这些文件工具仍然接收 Windows 路径（`D:\\...`），不要把 `/mnt/...` 传给它们。',
+  '- 构建缓存已重定向到 /dev/shm；静态链接的程序（Go、musl）不会走加速，`/mnt` 访问会明显变慢。',
+].join('\n')
+
 /**
  * Windows PowerShell 5.1 的 Get-Content / Select-String / Import-Csv 默认按
  * ANSI/OEM 读取文件，读 UTF-8 中文文件会乱码。PowerShell 7 本身默认 UTF-8，
@@ -90,14 +99,14 @@ function loadState() {
     const raw = JSON.parse(readFileSync(stateFile(), 'utf8').replace(/^\uFEFF/, ''))
     const state = emptyState()
     state.global = raw?.global === true
-    state.defaultMode = raw?.defaultMode === 'bash' ? 'bash' : 'pwsh'
+    state.defaultMode = raw?.defaultMode === 'bash' ? 'bash' : raw?.defaultMode === 'wsl' ? 'wsl' : 'pwsh'
     state.bashPath = typeof raw?.bashPath === 'string' ? raw.bashPath : ''
     state.pwshUtf8 = raw?.pwshUtf8 !== false
     const timeout = Number(raw?.timeoutMs)
     if (Number.isFinite(timeout)) state.timeoutMs = Math.min(MAX_TIMEOUT_MS, Math.max(1000, Math.trunc(timeout)))
     if (raw?.sessions !== null && typeof raw?.sessions === 'object') {
       for (const [id, mode] of Object.entries(raw.sessions)) {
-        if (typeof id === 'string' && (mode === 'bash' || mode === 'pwsh')) state.sessions[id] = mode
+        if (typeof id === 'string' && (mode === 'bash' || mode === 'pwsh' || mode === 'wsl')) state.sessions[id] = mode
       }
     }
     return state
@@ -171,6 +180,81 @@ function sessionRegistrationCount(sessionId) {
 }
 
 /**
+ * dsh-wsl-shift 的联动握手（由对方发布到 globalThis）。
+ *
+ * 约定：对方 ready 时暴露 createTool/status/onReady；我方在选中 wsl 时调用
+ * createTool 注册工具，并在自身启用期间发布 __DSH_BASH_ENV__ 让对方不要抢 bash 名字。
+ */
+function wslApi() {
+  const api = globalThis.__DSH_WSL_SHIFT__
+  if (api === undefined || api === null) return undefined
+  if (typeof api.createTool !== 'function') return undefined
+  return api
+}
+
+function wslStatus() {
+  const api = wslApi()
+  if (api === undefined) return { present: false, ready: false, distro: null }
+  let status
+  try {
+    status = typeof api.status === 'function' ? api.status() : { ready: api.ready === true, distro: api.distro ?? null }
+  } catch {
+    status = { ready: api.ready === true, distro: api.distro ?? null }
+  }
+  return {
+    present: true,
+    ready: status?.ready === true,
+    distro: typeof status?.distro === 'string' ? status.distro : null,
+  }
+}
+
+/** 我方对外握手：让 dsh-wsl-shift 知道终端由本插件统管，不要自己注册 bash。 */
+const BASH_ENV_HANDSHAKE = '__DSH_BASH_ENV__'
+
+/**
+ * 订阅 dsh-wsl-shift 的 ready 变化。
+ *
+ * 两个插件谁先加载不确定：这里做成幂等的“谁先到谁订阅”，
+ * 后续对账时再试一次即可补上（对方晚加载也能订阅到）。
+ */
+let wslReadySubscribed = false
+
+function subscribeWslReady(callback) {
+  if (wslReadySubscribed) return
+  const api = globalThis.__DSH_WSL_SHIFT__
+  if (typeof api?.onReady !== 'function') return
+  try {
+    api.onReady(callback)
+    wslReadySubscribed = true
+  } catch {
+    // 对方拒绝订阅时下次对账再试。
+  }
+}
+
+function publishHandshake() {
+  try {
+    globalThis[BASH_ENV_HANDSHAKE] = {
+      api: 1,
+      active: true,
+      version: '2.1.0',
+      ownsTerminal: true,
+      modes: ['pwsh', 'bash', 'wsl'],
+    }
+  } catch {
+    // globalThis 不可写时忽略。
+  }
+}
+
+function retireHandshake() {
+  try {
+    const current = globalThis[BASH_ENV_HANDSHAKE]
+    if (current !== undefined && current !== null) current.active = false
+  } catch {
+    // ignore
+  }
+}
+
+/**
  * 进程内共享的执行器开关。
  *
  * 插件热重载可能短暂存在两个实例：设置页由其中一个实例处理，执行器包装在另一个
@@ -196,11 +280,18 @@ export const name = 'dsh-bash-env'
 export function apply(ctx) {
   const state = loadState()
   const shared = sharedSettings(state.pwshUtf8)
-  /** @type {Map<object, { mode?: 'bash'|'pwsh', toolDefinition?: object, toolDispose?: () => void, restriction?: () => void, section?: () => void, busy?: boolean }>} */
+  /** @type {Map<object, { mode?: 'bash'|'pwsh'|'wsl', toolDefinition?: object, toolDispose?: () => void, restriction?: () => void, section?: () => void, busy?: boolean }>} */
   const records = new Map()
   let basePromise
   let defineToolPromise
   let bashPathPromise
+
+  // 握手：告诉 dsh-wsl-shift “终端由本插件统管”，它据此不抢 `bash` 这个名字。
+  // 禁用/卸载时把 active 置 false，对方即可独立接管。
+  publishHandshake()
+  ctx.effect(() => () => {
+    retireHandshake()
+  })
 
   const ensureBase = () => {
     basePromise ??= ctx.loader.import('@deepseek-ai/dsh-bash-local', () => ({})).then((mod) => {
@@ -266,8 +357,9 @@ export function apply(ctx) {
   const overrideOf = (agent) => state.sessions[idOf(agent)]
   const modeOf = (agent) => {
     const explicit = overrideOf(agent)
-    if (explicit === 'bash' || explicit === 'pwsh') return explicit
-    return state.global ? 'bash' : state.defaultMode
+    if (explicit === 'bash' || explicit === 'pwsh' || explicit === 'wsl') return explicit
+    if (state.global) return 'bash'
+    return state.defaultMode
   }
   const scopeOf = (agent) => {
     if (overrideOf(agent) !== undefined) return 'session'
@@ -275,10 +367,16 @@ export function apply(ctx) {
   }
   const statusLine = (agent) => `mode=${modeOf(agent)} scope=${scopeOf(agent)}`
   const humanStatus = (agent) => {
-    const mode = modeOf(agent) === 'bash' ? 'Git Bash' : 'PowerShell'
+    const current = modeOf(agent)
+    const status = wslStatus()
+    const label = current === 'bash'
+      ? 'Git Bash'
+      : current === 'wsl'
+        ? `WSL${status.distro === null ? '' : `（${status.distro}）`}`
+        : 'PowerShell'
     const scope = scopeOf(agent)
     const scopeText = scope === 'global' ? '全局' : scope === 'session' ? '仅本会话' : '默认'
-    return `当前终端：${mode}（${scopeText}）\n${statusLine(agent)}`
+    return `当前终端：${label}（${scopeText}）\n${statusLine(agent)}`
   }
   const permissionNote = (agent) => {
     try {
@@ -341,6 +439,39 @@ export function apply(ctx) {
     }
   }
 
+  /**
+ * 注册本插件自己的工具，并对“同名工具已被别的插件注册”给出明确诊断。
+ *
+ * 实测冲突：dsh-wsl-shift 在独立模式下也会注册名为 `bash` 的工具，
+ * 与本插件的 Git Bash 工具撞名，宿主抛 `tool "bash" is already registered in this scope`。
+ * 这条错误以前会让人以为“切换坏了”，所以这里转成可操作的提示。
+ */
+  const registerOwnTool = (agent, record, definition, sessionId) => {
+    const view = ctx.get('tools')?.view?.(agent)
+    if (view?.visible.has('bash') === true) {
+      ctx.logger.warn(
+        `dsh-bash-env: 会话 ${sessionId} 里已有别的插件注册的 \`bash\` 工具（很可能是 dsh-wsl-shift 独立模式），` +
+          '本插件不再重复注册。请重载或重启 dsh-wsl-shift，让它检测到 __DSH_BASH_ENV__ 握手后退出独立模式。',
+      )
+      record.conflict = true
+      return false
+    }
+    try {
+      record.toolDispose = agent.ctx.tools.register(definition)
+      trackRegistration(sessionId, record.toolDispose)
+      record.conflict = false
+      return true
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      if (message.includes('already registered')) {
+        ctx.logger.warn(`dsh-bash-env: \`bash\` 工具已被其它插件占用（会话 ${sessionId}）：${message}`)
+        record.conflict = true
+        return false
+      }
+      throw error
+    }
+  }
+
   const mountBash = async (agent, record) => {
     const Base = await ensureBase()
     const defineTool = await ensureDefineTool()
@@ -370,8 +501,7 @@ export function apply(ctx) {
         onWarning: (message) => ctx.logger.warn(`dsh-bash-env: ${message}`),
       })
     }
-    record.toolDispose = agent.ctx.tools.register(record.toolDefinition)
-    trackRegistration(sessionId, record.toolDispose)
+    registerOwnTool(agent, record, record.toolDefinition, sessionId)
     // Git Bash 模式下从工具目录里隐藏 pwsh。
     // restrict 是匿名限制、只能靠这条 disposer 撤销，所以同样登记到进程级注册表：
     // 换插件实例、Agent 重建之后仍能按 sessionId 找到并撤销，避免出现
@@ -395,6 +525,54 @@ export function apply(ctx) {
       ctx.logger.warn(`dsh-bash-env: 无法添加 Git Bash 提示：${String(error)}`)
     }
     record.mode = 'bash'
+  }
+
+  /**
+   * 挂载 WSL 模式：工具定义由 dsh-wsl-shift 提供，本插件只负责注册与生命周期，
+   * 以及隐藏 pwsh。对方未就绪时抛错，由 applyAgent 降级回 PowerShell。
+   */
+  const mountWsl = async (agent, record) => {
+    const api = wslApi()
+    const status = wslStatus()
+    if (api === undefined || status.ready !== true) {
+      throw new Error(
+        status.present ? 'dsh-wsl-shift 未就绪（WSL 或 Server 未启动）' : '未检测到 dsh-wsl-shift（未安装或未启用）',
+      )
+    }
+    const sessionId = idOf(agent)
+    record.sessionId = sessionId
+    record.agent = agent
+    releaseSessionRegistrations(sessionId)
+
+    const isolated = agent.ctx.isolate('shell')
+    const subprocess = ctx.get('subprocess')
+    if (subprocess !== undefined) {
+      Object.defineProperty(isolated, 'subprocess', { value: subprocess, configurable: true })
+    }
+    const definition = await api.createTool({ ctx: isolated, agent })
+    record.toolDefinition = definition
+    // WSL 模式下 `bash` 本来就该存在：如果对方已自己注册（独立模式），
+    // 就直接用它的，本插件不再重复注册，也不报错。
+    registerOwnTool(agent, record, definition, sessionId)
+
+    try {
+      const dispose = agent.ctx.tools.restrict({ deny: ['pwsh'] })
+      record.restriction = dispose
+      trackRegistration(sessionId, dispose)
+    } catch (error) {
+      ctx.logger.debug?.(`dsh-bash-env: WSL 模式无需隐藏 pwsh：${String(error)}`)
+    }
+    try {
+      record.section = agent.ctx.systemPrompt.section({
+        name: 'dsh-bash-env/wsl',
+        order: 1010,
+        text: () => WSL_RULE,
+      })
+      trackRegistration(sessionId, record.section)
+    } catch (error) {
+      ctx.logger.warn(`dsh-bash-env: 无法添加 WSL 提示：${String(error)}`)
+    }
+    record.mode = 'wsl'
   }
 
   /**
@@ -453,6 +631,14 @@ export function apply(ctx) {
         ensurePwshVisible(agent)
         ensurePwshRule(agent, record)
       }
+      // WSL 运行时中途失效：降级为 PowerShell，保留会话选择以便恢复。
+      if (desired === 'wsl' && wslStatus().ready !== true) {
+        unmountBash(record)
+        record.mode = 'pwsh'
+        ensurePwshVisible(agent)
+        ensurePwshRule(agent, record)
+        ctx.logger.warn(`dsh-bash-env: WSL 运行时不再就绪，会话 ${sessionId} 已降级为 PowerShell。`)
+      }
       return true
     }
 
@@ -460,7 +646,18 @@ export function apply(ctx) {
     try {
       unmountBash(record)
       if (desired === 'bash') await mountBash(agent, record)
-      else {
+      else if (desired === 'wsl') {
+        try {
+          await mountWsl(agent, record)
+        } catch (error) {
+          // WSL 未就绪：降级为 PowerShell，保留会话里选择的 wsl，等它就绪后再切回来。
+          ctx.logger.warn(`dsh-bash-env: WSL 模式不可用，已降级为 PowerShell：${String(error)}`)
+          record.mode = 'pwsh'
+          ensurePwshVisible(agent)
+          ensurePwshRule(agent, record)
+          return false
+        }
+      } else {
         ensurePwshVisible(agent)
         ensurePwshRule(agent, record)
       }
@@ -687,6 +884,10 @@ export function apply(ctx) {
   // 因此这里改成“能救就救”：PowerShell 模式下若 `pwsh` 可用，则把这次 bash 调用
   // 转成 pwsh 执行（参数同名，可直接复用），由 tools/execute 改写工具名。
   const fallbackCalls = new WeakSet()
+  /** 记下被判为“误用 bash”的那次执行，供 post-execute 加说明行。 */
+  const fallbackExecuted = new WeakSet()
+  /** exec → 该次调用的会话模式，供 tools/execute 判断是否允许改名。 */
+  const execModes = new WeakMap()
 
   ctx.effect(() =>
     ctx.tools.guard((exec) => {
@@ -696,6 +897,9 @@ export function apply(ctx) {
       const agent = exec.agent ?? ctx.agents.currentInitiator()
       if (agent === undefined) return undefined
       const mode = modeOf(agent)
+      execModes.set(exec, mode)
+      // WSL 模式下 `bash` 是 dsh-wsl-shift 注册的合法工具，绝不改名、绝不拒绝。
+      if (mode === 'wsl') return undefined
       if (exec.name === 'bash' && mode !== 'bash') {
         const view = ctx.get('tools')?.view?.(agent)
         if (view?.visible.has('pwsh') === true) {
@@ -714,14 +918,18 @@ export function apply(ctx) {
 
   // 把误用的 bash 调用透明地转成 pwsh 执行。名字在 dispatchToolBody 里是当场解析的，
   // 所以在这里改 exec.name 就能命中 pwsh 工具；参数结构（command/description/timeoutMs/workdir）一致。
-  const fallbackExecuted = new WeakSet()
-
   ctx.effect(() =>
     ctx.on('tools/execute', (exec, next) => {
-      if (exec.name === 'bash' && fallbackCalls.has(exec)) {
-        fallbackCalls.delete(exec)
-        exec.name = 'pwsh'
-        fallbackExecuted.add(exec)
+      // 双保险：即使 guard 那侧判定有偏差，wsl 模式也绝不改名（那是 dsh-wsl-shift 的工具）。
+      if (fallbackCalls.has(exec)) {
+        const mode = execModes.get(exec) ?? (exec.agent === undefined ? undefined : modeOf(exec.agent))
+        if (exec.name === 'bash' && mode !== 'wsl') {
+          fallbackCalls.delete(exec)
+          exec.name = 'pwsh'
+          fallbackExecuted.add(exec)
+        } else {
+          fallbackCalls.delete(exec)
+        }
       }
       return next()
     }),
@@ -752,6 +960,12 @@ export function apply(ctx) {
       ctx.on('tools/change', () => scheduleReconcile()),
       ctx.on('app-boot/config-reload', () => scheduleReconcile()),
     ]
+    // dsh-wsl-shift 的 ready 是异步的：它一就绪就重新对账，
+    // 让选了 wsl 的会话自动从 PowerShell 降级状态恢复成 WSL。
+    subscribeWslReady(() => {
+      const hasWslSession = Object.values(state.sessions).includes('wsl') || state.defaultMode === 'wsl'
+      if (hasWslSession) scheduleReconcile()
+    })
     return () => {
       for (const dispose of disposers) dispose()
       if (reconcileTimer !== undefined) {
@@ -765,8 +979,8 @@ export function apply(ctx) {
   ctx.effect(() =>
     ctx.commands.register({
       name: 'terminal',
-      description: '切换当前会话的终端：PowerShell / Git Bash，或全局替换',
-      input: { hint: 'status | pwsh | bash | global | off' },
+      description: '切换当前会话的终端：PowerShell / Git Bash / WSL，或全局替换',
+      input: { hint: 'status | pwsh | bash | wsl | global | off' },
       handler: async ({ agent, rawInput }) => {
         const id = idOf(agent)
         const arg = rawInput.trim().toLowerCase()
@@ -782,6 +996,32 @@ export function apply(ctx) {
           return {
             kind: 'success',
             text: `已切换为 Git Bash（仅本会话）。${permissionNote(agent)}\n${statusLine(agent)}`,
+          }
+        }
+
+        if (arg === 'wsl') {
+          const status = wslStatus()
+          if (status.present !== true) {
+            return {
+              kind: 'error',
+              text: '未检测到 dsh-wsl-shift 插件：请先安装并启用它，然后重试。',
+            }
+          }
+          if (status.ready !== true) {
+            return {
+              kind: 'error',
+              text: `dsh-wsl-shift 尚未就绪${status.distro === null ? '' : `（${status.distro}）`}：请等它启动完成，或用 /wsl-shift doctor 查看原因。`,
+            }
+          }
+          state.sessions[id] = 'wsl'
+          save()
+          const applied = await applyAgent(agent)
+          if (!applied) {
+            return { kind: 'error', text: `切换到 WSL 失败，已回退 PowerShell。${statusLine(agent)}` }
+          }
+          return {
+            kind: 'success',
+            text: `已切换为 WSL${status.distro === null ? '' : `（${status.distro}）`}（仅本会话）。\n${statusLine(agent)}`,
           }
         }
 
@@ -831,6 +1071,8 @@ export function apply(ctx) {
     bashPath: state.bashPath,
     timeoutMs: state.timeoutMs,
     pwshUtf8: state.pwshUtf8,
+    // 让设置页知道 WSL 选项是否可用（dsh-wsl-shift 就绪才有意义）。
+    wsl: wslStatus(),
   })
 
   const detectResult = (pathOverride) => {
@@ -871,7 +1113,9 @@ export function apply(ctx) {
 
   const updateSettings = async (input) => {
     if (typeof input.global !== 'boolean') throw new Error('global 必须是布尔值')
-    if (input.defaultMode !== 'pwsh' && input.defaultMode !== 'bash') throw new Error('defaultMode 必须是 pwsh 或 bash')
+    if (input.defaultMode !== 'pwsh' && input.defaultMode !== 'bash' && input.defaultMode !== 'wsl') {
+      throw new Error('defaultMode 必须是 pwsh、bash 或 wsl')
+    }
     const bashPath = validateBashPath(input.bashPath)
     const timeoutMs = Number(input.timeoutMs)
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > MAX_TIMEOUT_MS) {
@@ -920,9 +1164,10 @@ export function apply(ctx) {
             void readJsonBody(request)
               .then(async (body) => {
                 const sessionId = typeof body?.session === 'string' ? body.session : ''
-                const mode = body?.mode === 'bash' ? 'bash' : body?.mode === 'pwsh' ? 'pwsh' : undefined
+                const requested = body?.mode
+                const mode = requested === 'bash' || requested === 'pwsh' || requested === 'wsl' ? requested : undefined
                 if (sessionId.length === 0 || mode === undefined) {
-                  sendJson(response, 400, { ok: false, error: '需要 { session, mode: "bash" | "pwsh" }' })
+                  sendJson(response, 400, { ok: false, error: '需要 { session, mode: "bash" | "pwsh" | "wsl" }' })
                   return
                 }
                 const agent = ctx.agents.get(sessionId)
@@ -989,12 +1234,13 @@ export function apply(ctx) {
                 storedSession: state.sessions[sessionId] ?? null,
                 recordMode: record?.mode ?? null,
                 recordBusy: record?.busy === true,
+                conflict: record?.conflict === true,
                 registrations: sessionRegistrationCount(sessionId),
                 visible,
                 known,
               }
             })
-            sendJson(response, 200, { global: state.global, defaultMode: state.defaultMode, agents })
+            sendJson(response, 200, { global: state.global, defaultMode: state.defaultMode, wsl: wslStatus(), agents })
           },
         }),
         webServer.register({
@@ -1013,7 +1259,7 @@ export function apply(ctx) {
                 : state.global
                   ? 'global'
                   : 'default'
-            return new Response(JSON.stringify({ mode, scope }), {
+            return new Response(JSON.stringify({ mode, scope, wsl: wslStatus() }), {
               headers: { 'content-type': 'application/json; charset=utf-8' },
             })
           },
