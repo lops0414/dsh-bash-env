@@ -98,6 +98,60 @@ function idOf(agent) {
 }
 
 /**
+ * 进程级的 restrict 撤销函数登记表。
+ *
+ * restrict 是匿名限制，只能靠它返回的 disposer 撤销。把它按 sessionId 记在
+ * globalThis 上，插件换实例 / Agent 重建之后仍然能找到并撤销，避免 pwsh 被
+ * 一条谁也解不开的旧限制永久隐藏。
+ */
+const RESTRICTION_KEY = Symbol.for('dsh-bash-env.restrictions')
+
+function restrictionRegistry() {
+  if (globalThis[RESTRICTION_KEY] === undefined) globalThis[RESTRICTION_KEY] = new Map()
+  return globalThis[RESTRICTION_KEY]
+}
+
+function trackRestriction(sessionId, dispose) {
+  if (typeof dispose !== 'function' || sessionId.length === 0) return
+  const registry = restrictionRegistry()
+  const set = registry.get(sessionId) ?? new Set()
+  set.add(dispose)
+  registry.set(sessionId, set)
+}
+
+function dropRestriction(sessionId, dispose) {
+  if (typeof dispose !== 'function') return
+  try {
+    dispose()
+  } catch {
+    // 所属 fiber 可能已经销毁，限制随之消失。
+  }
+  const registry = restrictionRegistry()
+  const set = registry.get(sessionId)
+  if (set === undefined) return
+  set.delete(dispose)
+  if (set.size === 0) registry.delete(sessionId)
+}
+
+/** 撤销某个会话名下所有已知限制；返回撤销的条数。 */
+function releaseRestrictionsFor(sessionId) {
+  const registry = restrictionRegistry()
+  const set = registry.get(sessionId)
+  if (set === undefined) return 0
+  registry.delete(sessionId)
+  let released = 0
+  for (const dispose of set) {
+    try {
+      dispose()
+      released += 1
+    } catch {
+      // 限制可能已随 Agent 销毁。
+    }
+  }
+  return released
+}
+
+/**
  * 进程内共享的执行器开关。
  *
  * 插件热重载可能短暂存在两个实例：设置页由其中一个实例处理，执行器包装在另一个
@@ -229,7 +283,9 @@ export function apply(ctx) {
         failures.push(`${label}: ${String(error)}`)
       }
     }
-    attempt('restriction', record.restriction)
+    attempt('restriction', () => {
+      if (record.restriction !== undefined) dropRestriction(record.sessionId ?? '', record.restriction)
+    })
     attempt('section', record.section)
     attempt('tool', record.toolDispose)
     if (failures.length > 0) {
@@ -245,6 +301,7 @@ export function apply(ctx) {
     const Base = await ensureBase()
     const defineTool = await ensureDefineTool()
     const bashPath = await ensureBashPath()
+    record.sessionId = idOf(agent)
     if (record.toolDefinition === undefined) {
       // 关键：在独立的 shell 隔离域里实例化官方执行器。直接放在 agent.ctx 上会
       // 撞上宿主已注册的 pwsh shell（service "shell" has been registered）。
@@ -265,11 +322,18 @@ export function apply(ctx) {
       })
     }
     record.toolDispose = agent.ctx.tools.register(record.toolDefinition)
-    // 注意：这里**不再**用 tools.restrict 隐藏 pwsh。
-    // restrict 是一条匿名限制，只能由当时的 disposer 撤销；插件重载/记录丢失后
-    // 它就变成谁也解不开的死限制，导致切回 PowerShell 时 pwsh 工具永久消失。
-    // 现在 pwsh 在 Git Bash 模式下保持可见，但由 tools.guard 拒绝并给出指引，
-    // 这样切回 PowerShell 时一定能拿到可用的 pwsh。
+    // Git Bash 模式下从工具目录里隐藏 pwsh。
+    // restrict 是匿名限制、只能靠这条 disposer 撤销，所以额外登记到进程级注册表：
+    // 换插件实例、Agent 重建之后仍能按 sessionId 找到并撤销，避免出现
+    // “切回 PowerShell 却再也看不到 pwsh”的死限制。
+    try {
+      const dispose = agent.ctx.tools.restrict({ deny: ['pwsh'] })
+      record.restriction = dispose
+      trackRestriction(idOf(agent), dispose)
+    } catch (error) {
+      // 预设里没有 pwsh（例如最小化预设）时会报 unknown global tool，此时无需隐藏。
+      ctx.logger.debug?.(`dsh-bash-env: 无需隐藏 pwsh：${String(error)}`)
+    }
     try {
       record.section = agent.ctx.systemPrompt.section({
         name: 'dsh-bash-env/gitbash',
@@ -280,6 +344,33 @@ export function apply(ctx) {
       ctx.logger.warn(`dsh-bash-env: 无法添加 Git Bash 提示：${String(error)}`)
     }
     record.mode = 'bash'
+  }
+
+  /**
+   * 切回 PowerShell 时，确保 pwsh 真的回到工具目录。
+   *
+   * 如果它存在却被限制挡住（`visible.pwsh === false && known.pwsh === true`），
+   * 说明有遗留的 restrict：撤销本会话登记过的所有限制再检查一次。
+   */
+  const ensurePwshVisible = (agent) => {
+    const tools = ctx.get('tools')
+    const view = tools?.view?.(agent)
+    if (view === undefined) return
+    if (view.visible.has('pwsh')) return
+    if (!view.knownNames.has('pwsh')) {
+      // 该 Agent 的预设本身就没有 pwsh（例如最小化预设），无从恢复。
+      return
+    }
+    const sessionId = idOf(agent)
+    const released = releaseRestrictionsFor(sessionId)
+    const after = tools.view(agent)
+    if (after.visible.has('pwsh')) {
+      ctx.logger.warn(`dsh-bash-env: 撤销了 ${released} 条遗留的 pwsh 限制，pwsh 已恢复（会话 ${sessionId}）。`)
+    } else {
+      ctx.logger.warn(
+        `dsh-bash-env: pwsh 仍被一条本插件无法撤销的限制隐藏（会话 ${sessionId}）。请完整重启 DSH 以清理旧实例留下的限制。`,
+      )
+    }
   }
 
   /**
@@ -294,12 +385,17 @@ export function apply(ctx) {
     }
     if (record.busy === true) return false
     const desired = modeOf(agent)
-    if (record.mode === desired) return true
+    if (record.mode === desired) {
+      // 即使模式已一致，也检查一次 pwsh 是否被遗留限制藏住。
+      if (desired === 'pwsh') ensurePwshVisible(agent)
+      return true
+    }
 
     record.busy = true
     try {
       unmountBash(record)
       if (desired === 'bash') await mountBash(agent, record)
+      else ensurePwshVisible(agent)
       return true
     } catch (error) {
       ctx.logger.warn(`dsh-bash-env: 无法为 Agent 应用终端设置：${String(error)}`)
