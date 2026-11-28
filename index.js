@@ -850,8 +850,12 @@ export function apply(ctx) {
 
   // 选择器挂载时读取状态：用只读 HTTP 路由，避免每次打开页面都往会话日志里写
   // 一次 /terminal status 命令记录。
-  const webServer = ctx.get('webServer')
-  if (webServer !== undefined) {
+  //
+  // 用 ctx.inject 而不是直接 ctx.get('webServer')：插件挂载可能早于 webserver，
+  // 一次性的 get 取不到就永久没有路由了（表现为 404 / 诊断失明）。
+  ctx.inject(['webServer'], (webCtx) => {
+    const webServer = webCtx.webServer
+    if (webServer === undefined) return
     ctx.effect(() => {
       const disposers = [
         webServer.register({
@@ -1008,7 +1012,7 @@ export function apply(ctx) {
         for (const dispose of disposers) dispose()
       }
     })
-  }
+  })
 
   if (state.global) {
     ctx.logger.warn(
