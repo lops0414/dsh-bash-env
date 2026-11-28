@@ -123,6 +123,20 @@ DeepSeek Harness 的 Windows 终端插件：在输入框「完全权限」右侧
 
 因此“切到 PowerShell 但工具目录里只有 bash”这类漂移会被自动清理。
 
+**（4）模型会惯性调用已经不存在的 `bash`。** 会话中途切换时，前面几轮上下文里还留着“本会话用 Git Bash”的记录，模型会继续调用 `bash`，收到拒绝后仍可能重试，看起来就像“切换没生效”。
+
+现在切换的两个方向都会写入对应的系统提示段：
+
+- Git Bash 模式：`dsh-bash-env/gitbash`，声明 `pwsh` 不存在；
+- PowerShell 模式：`dsh-bash-env/pwsh`，声明 **`bash` 不存在、不要重试**，并提示若 `pwsh` 返回“未知工具”就如实告知用户。
+
+拒绝文案也改成强调“本会话没有该工具”，避免模型误以为“工具还在只是被禁用”：
+
+```text
+Error: 本会话没有 `bash` 工具：当前终端是 PowerShell，`bash` 已从工具清单移除。
+       请改用 `pwsh` 工具执行命令，不要重试 `bash`；…
+```
+
 ### 手动验证某个会话的切换
 
 `POST /plugins/dsh-bash-env/session-mode`，body：
@@ -140,10 +154,22 @@ DeepSeek Harness 的 Windows 终端插件：在输入框「完全权限」右侧
 切回：
 
 ```json
-{"ok":true,"mode":"pwsh","visible":{"bash":false,"pwsh":true},"registrations":0}
+{"ok":true,"mode":"pwsh","visible":{"bash":false,"pwsh":true},"registrations":1}
 ```
 
-`registrations` 是该会话名下仍登记的注册数，切回 PowerShell 后应为 `0`。
+`registrations` 是该会话名下仍登记的注册数：
+
+- Git Bash 模式 = 3（bash 工具 + 隐藏 pwsh 的限制 + Git Bash 提示段）；
+- PowerShell 模式 = 1（只剩“bash 不存在”的提示段，工具与限制都已撤销）；
+- 若 PowerShell 模式下大于 1，说明还有旧注册没清掉。
+
+### 切换是否影响进行中的那一轮？
+
+工具目录与系统提示都是**每次请求重新组装**的：
+
+- 切换本身立即生效（`visible` 立刻改变）；
+- 正在执行的那一步已经拿到的工具集不会中途改变，**下一步**就会用新的目录；
+- 因此切换后继续对话即可，不需要新开会话。确实遇到模型仍死调用旧工具时，新开会话是最省事的兜底，但不再是必需。
 
 ### 后台任务
 
@@ -391,7 +417,8 @@ node --check client.js
 - 选择器状态路由可用：`GET /plugins/dsh-bash-env/terminal-state?session=<id>` 返回 `{"mode":"bash","scope":"session"}`
 - Agent 诊断路由可用：`GET /plugins/dsh-bash-env/agents` 返回每个在线 Agent 的模式与 `bash`/`pwsh` 可见性
 - 会话切换路由可用：`POST /plugins/dsh-bash-env/session-mode` 与选择器同路径，返回切换后 `visible` 与 `registrations`
-- 真实往返（问题会话 `session-49c1bbdf…`）：`bash` → `visible {bash:true, pwsh:false}`、`registrations:3`；再切回 `pwsh` → `visible {bash:false, pwsh:true}`、`registrations:0`
+- 真实往返（问题会话 `session-49c1bbdf…`）：`bash` → `visible {bash:true, pwsh:false}`、`registrations:3`；再切回 `pwsh` → `visible {bash:false, pwsh:true}`、`registrations:1`（仅剩 PowerShell 提示段）
+- 切换后系统提示带有对应终端说明（Git Bash 模式声明无 `pwsh`，PowerShell 模式声明无 `bash`）
 - 同一进程内多会话并存时，模式互不影响：pwsh 会话 `bash:false`、`pwsh:true`；bash 会话 `bash:true`、`pwsh` 被隐藏（`visible:false`，`known:true`）
 - Git Bash ↔ PowerShell 往返切换实测：切换后工具目录即时更新，切回 PowerShell 时 `pwsh` 恢复可用，无需重启 DSH
 - 设置读写可用：`GET/POST /plugins/dsh-bash-env/settings`

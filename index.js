@@ -34,6 +34,19 @@ const BASH_RULE = [
 ].join('\n')
 
 /**
+ * 切回 PowerShell 后写进系统提示的规则。
+ *
+ * 会话中途切换时，模型上下文里往往还留着“本会话用 Git Bash”的旧印象，会惯性调用
+ * 已经不存在的 `bash`。这条规则明确告诉它当前只有 `pwsh`，不要重试 `bash`。
+ */
+const PWSH_RULE = [
+  '## Shell: PowerShell',
+  '- 当前会话的终端是 PowerShell：`bash` 工具**不存在**，不要再调用或重试 `bash`。',
+  '- 执行命令请使用 `pwsh` 工具；路径用 Windows 形式（`C:\\...`），环境变量用 `$env:NAME`。',
+  '- 如果 `pwsh` 调用返回“未知工具”，说明本会话的工具目录还没刷新：请如实告知用户，让用户重新发起一轮或新开会话，不要反复尝试 `bash`。',
+].join('\n')
+
+/**
  * Windows PowerShell 5.1 的 Get-Content / Select-String / Import-Csv 默认按
  * ANSI/OEM 读取文件，读 UTF-8 中文文件会乱码。PowerShell 7 本身默认 UTF-8，
  * 加上这些默认参数也无害。
@@ -303,7 +316,29 @@ export function apply(ctx) {
     record.restriction = undefined
     record.section = undefined
     record.toolDispose = undefined
+    record.pwshSection = undefined
     record.mode = 'pwsh'
+  }
+
+  /**
+   * 切回 PowerShell 后补一条规则，告诉模型 `bash` 已经不存在。
+   *
+   * 会话中途切换时，模型上下文里还留着“本会话是 Git Bash”的旧印象，会惯性重试
+   * 已被移除的 `bash`。这条 section 让下一次请求就带上正确的终端说明。
+   */
+  const ensurePwshRule = (agent, record) => {
+    if (record.pwshSection !== undefined) return
+    try {
+      const dispose = agent.ctx.systemPrompt.section({
+        name: 'dsh-bash-env/pwsh',
+        order: 1010,
+        text: () => PWSH_RULE,
+      })
+      record.pwshSection = dispose
+      trackRegistration(idOf(agent), dispose)
+    } catch (error) {
+      ctx.logger.warn(`dsh-bash-env: 无法添加 PowerShell 提示：${String(error)}`)
+    }
   }
 
   const mountBash = async (agent, record) => {
@@ -312,6 +347,7 @@ export function apply(ctx) {
     const bashPath = await ensureBashPath()
     const sessionId = idOf(agent)
     record.sessionId = sessionId
+    record.agent = agent
     // 挂载前先清掉该会话可能遗留的旧注册（旧实例遗留的 bash 工具/限制），
     // 否则会出现重复注册或“切走了 bash 却还在”的漂移。
     releaseSessionRegistrations(sessionId)
@@ -398,6 +434,8 @@ export function apply(ctx) {
       record = {}
       records.set(agent, record)
     }
+    record.agent = agent
+    record.sessionId = idOf(agent)
     if (record.busy === true) return false
     const desired = modeOf(agent)
     if (record.mode === desired) {
@@ -408,9 +446,13 @@ export function apply(ctx) {
       const staleBash = desired === 'pwsh' && view?.visible.has('bash') === true
       if (staleBash) {
         const released = releaseSessionRegistrations(sessionId)
+        record.pwshSection = undefined
         ctx.logger.warn(`dsh-bash-env: 清理了 ${released} 条残留注册，bash 已从工具目录移除（会话 ${sessionId}）。`)
       }
-      if (desired === 'pwsh') ensurePwshVisible(agent)
+      if (desired === 'pwsh') {
+        ensurePwshVisible(agent)
+        ensurePwshRule(agent, record)
+      }
       return true
     }
 
@@ -418,7 +460,10 @@ export function apply(ctx) {
     try {
       unmountBash(record)
       if (desired === 'bash') await mountBash(agent, record)
-      else ensurePwshVisible(agent)
+      else {
+        ensurePwshVisible(agent)
+        ensurePwshRule(agent, record)
+      }
       return true
     } catch (error) {
       ctx.logger.warn(`dsh-bash-env: 无法为 Agent 应用终端设置：${String(error)}`)
@@ -639,10 +684,10 @@ export function apply(ctx) {
       if (agent === undefined) return undefined
       const mode = modeOf(agent)
       if (exec.name === 'bash' && mode !== 'bash') {
-        return '当前会话的终端是 PowerShell，`bash` 工具不可用：请改用 `pwsh` 工具执行命令。如果确实需要 Git Bash，请让用户在输入框旁的选择器里切换到 Git Bash。'
+        return '本会话没有 `bash` 工具：当前终端是 PowerShell，`bash` 已从工具清单移除。请改用 `pwsh` 工具执行命令，不要重试 `bash`；若确实需要 Git Bash，请让用户在输入框旁的选择器里切换。'
       }
       if (exec.name === 'pwsh' && mode === 'bash') {
-        return '当前会话的终端是 Git Bash，`pwsh` 工具不可用：请改用 `bash` 工具执行命令。如果确实需要 PowerShell，请让用户在输入框旁的选择器里切换回 PowerShell。'
+        return '本会话没有 `pwsh` 工具：当前终端是 Git Bash。请改用 `bash` 工具执行命令，不要重试 `pwsh`；若确实需要 PowerShell，请让用户在输入框旁的选择器里切换。'
       }
       return undefined
     }),
