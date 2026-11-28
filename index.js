@@ -220,20 +220,20 @@ export function apply(ctx) {
   }
 
   const unmountBash = (record) => {
-    try {
-      record.restriction?.()
-    } catch {
-      // 旧限制可能已随 Agent 销毁。
+    const failures = []
+    const attempt = (label, dispose) => {
+      if (typeof dispose !== 'function') return
+      try {
+        dispose()
+      } catch (error) {
+        failures.push(`${label}: ${String(error)}`)
+      }
     }
-    try {
-      record.section?.()
-    } catch {
-      // 旧 section 可能已随 Agent 销毁。
-    }
-    try {
-      record.toolDispose?.()
-    } catch {
-      // 旧工具注册可能已随 Agent 销毁。
+    attempt('restriction', record.restriction)
+    attempt('section', record.section)
+    attempt('tool', record.toolDispose)
+    if (failures.length > 0) {
+      ctx.logger.warn(`dsh-bash-env: 撤销 Git Bash 注册时出错（可能是 Agent 已销毁）：${failures.join('; ')}`)
     }
     record.restriction = undefined
     record.section = undefined
@@ -321,6 +321,29 @@ export function apply(ctx) {
 
   const applyAll = async () => {
     await Promise.all(ctx.agents.list().map((agent) => applyAgent(agent)))
+  }
+
+  /**
+   * 延后一次全量对账。
+   *
+   * applyAgent 本身是幂等的（目标模式已一致就直接返回），所以注册/撤销工具触发的
+   * tools/change 会在下一次对账里自然收敛，不会形成死循环。
+   */
+  let reconcileTimer
+  let reconciling = false
+  const scheduleReconcile = () => {
+    if (reconcileTimer !== undefined) return
+    reconcileTimer = setTimeout(() => {
+      reconcileTimer = undefined
+      if (reconciling) return
+      reconciling = true
+      void applyAll()
+        .catch((error) => ctx.logger.warn(`dsh-bash-env: 终端状态对账失败：${String(error)}`))
+        .finally(() => {
+          reconciling = false
+        })
+    }, 50)
+    reconcileTimer.unref?.()
   }
 
   /** 路径或超时改变后，现有 bash Agent 需要重建执行器实例。 */
@@ -487,11 +510,13 @@ export function apply(ctx) {
   ctx.effect(() =>
     ctx.tools.guard((exec) => {
       if (exec.name !== 'bash' && exec.name !== 'pwsh') return undefined
-      const agent = ctx.agents.currentInitiator()
+      // 优先用这次调用自己的 Agent；currentInitiator 在多 Agent/子 Agent 场景
+      // 可能指向别的会话，会把模式判断错。
+      const agent = exec.agent ?? ctx.agents.currentInitiator()
       if (agent === undefined) return undefined
       const mode = modeOf(agent)
       if (exec.name === 'bash' && mode !== 'bash') {
-        return 'Git Bash 尚未为此会话启用。请用输入框旁的终端选择器切换到 Git Bash。'
+        return '当前会话的终端是 PowerShell，`bash` 工具不可用：请改用 `pwsh` 工具执行命令。如果确实需要 Git Bash，请让用户在输入框旁的选择器里切换到 Git Bash。'
       }
       if (exec.name === 'pwsh' && mode === 'bash') {
         return '此会话已切换到 Git Bash，pwsh 不可用。'
@@ -506,9 +531,17 @@ export function apply(ctx) {
         void applyAgent(agent)
       }),
       ctx.on('agent/disposed', ({ agent }) => release(agent)),
+      // 兜底对账：Agent 的工具集发生变化（预设挂载、插件重载、外部 restrict）
+      // 时重新对齐一次，避免残留 bash 工具或缺失切换。
+      ctx.on('tools/change', () => scheduleReconcile()),
+      ctx.on('app-boot/config-reload', () => scheduleReconcile()),
     ]
     return () => {
       for (const dispose of disposers) dispose()
+      if (reconcileTimer !== undefined) {
+        clearTimeout(reconcileTimer)
+        reconcileTimer = undefined
+      }
       for (const agent of [...records.keys()]) release(agent)
     }
   })
@@ -653,6 +686,43 @@ export function apply(ctx) {
   if (webServer !== undefined) {
     ctx.effect(() => {
       const disposers = [
+        webServer.register({
+          // 诊断：每个在线 Agent 的终端模式、记录状态与实际工具可见性。
+          path: '/plugins/dsh-bash-env/agents',
+          handler: (request, response) => {
+            if (request.method !== 'GET') {
+              response.statusCode = 405
+              response.setHeader('allow', 'GET')
+              response.end()
+              return
+            }
+            const tools = ctx.get('tools')
+            const agents = ctx.agents.list().map((agent) => {
+              const sessionId = idOf(agent)
+              let visible
+              try {
+                const view = tools?.view?.(agent)
+                visible = view === undefined ? null : {
+                  bash: view.visible.has('bash'),
+                  pwsh: view.visible.has('pwsh'),
+                }
+              } catch (error) {
+                visible = { error: String(error) }
+              }
+              const record = records.get(agent)
+              return {
+                sessionId,
+                mode: modeOf(agent),
+                scope: scopeOf(agent),
+                storedSession: state.sessions[sessionId] ?? null,
+                recordMode: record?.mode ?? null,
+                recordBusy: record?.busy === true,
+                visible,
+              }
+            })
+            sendJson(response, 200, { global: state.global, defaultMode: state.defaultMode, agents })
+          },
+        }),
         webServer.register({
           path: '/plugins/dsh-bash-env/terminal-state',
           resource: (request) => {

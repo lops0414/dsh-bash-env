@@ -70,6 +70,30 @@ DeepSeek Harness 的 Windows 终端插件：在输入框「完全权限」右侧
 
 状态保存在 `$DSH_HOME/dsh-bash-env/state.json`，重启后按会话恢复。
 
+### 切到 PowerShell 后模型还在报 Git Bash？
+
+曾经出现过的症状：在会话里用输入框旁的选中器切到 **PowerShell**，之后模型每次调用 `bash` 都被拒，报
+
+```text
+Error: Git Bash 尚未为此会话启用。请用输入框旁的终端选择器切换到 Git Bash。
+```
+
+原因不是状态没写进去，而是**拒绝逻辑取错了 Agent**：`tools.guard` 里用 `ctx.agents.currentInitiator()` 判断“当前是哪个会话”，同一进程里开着多个会话/子 Agent 时它会指向另一个 Agent，那个 Agent 恰好是 PowerShell 模式，于是把真正处于 Git Bash 模式的会话的 `bash` 调用也拦了。
+
+已修复：
+
+- 改用这次调用自己的 `exec.agent`（取不到才回退 `currentInitiator`）；
+- 拒绝文案改成可操作的说法：「当前会话的终端是 PowerShell，`bash` 工具不可用：请改用 `pwsh` 工具…」；
+- 增加兜底对账：`tools/change` / `app-boot/config-reload` 后重新对齐所有 Agent，撤销失败会写 warn 而不是静默吞掉；
+- 新增只读诊断路由 `GET /plugins/dsh-bash-env/agents`，列出每个在线 Agent 的模式、存储值、记录状态和 `bash`/`pwsh` 是否可见。
+
+诊断输出示例（同一进程里两条会话，模式互不影响）：
+
+```json
+{"sessionId":"session-ec23…","mode":"pwsh","storedSession":"pwsh","recordMode":"pwsh","visible":{"bash":false,"pwsh":true}}
+{"sessionId":"session-49c1…","mode":"bash","storedSession":"bash","recordMode":"bash","visible":{"bash":true,"pwsh":false}}
+```
+
 ### 后台任务
 
 自定义 `bash` 工具支持 `run_in_background: true`，和官方 bash 工具使用同一套 jobs：
@@ -314,6 +338,8 @@ node --check client.js
 - 显示层干净：同一调用的 `tool/call` 参数与 `job/registered` label 都只有模型原始命令，无 preamble
 - 设置开关即时生效（进程级共享状态，无需重启插件）
 - 选择器状态路由可用：`GET /plugins/dsh-bash-env/terminal-state?session=<id>` 返回 `{"mode":"bash","scope":"session"}`
+- Agent 诊断路由可用：`GET /plugins/dsh-bash-env/agents` 返回每个在线 Agent 的模式与 `bash`/`pwsh` 可见性
+- 同一进程内多会话并存时，模式互不影响：pwsh 会话 `bash:false`，bash 会话 `bash:true`
 - 设置读写可用：`GET/POST /plugins/dsh-bash-env/settings`
 - 路径检测可用：`GET /plugins/dsh-bash-env/detect?path=<abs bash.exe>` 返回 `{"ok":true,"path":"D:\\Apps\\Git\\bin\\bash.exe"}`
 - 设置页已注册到 `settings.section`，标签为「Git Bash 终端」
