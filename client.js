@@ -101,7 +101,18 @@ window.__ModuleLoader__.load({
       '.dbe-trigger:disabled{color:var(--dsw-alias-label-dimmed);cursor:default}',
       '.dbe-trigger-icon{display:inline-flex;flex:none;width:14px;height:14px;color:inherit}',
       '.dbe-trigger-icon svg{width:14px;height:14px}',
-      '.dbe-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      // 触发按钮的文本宽度固定成「PowerShell」那么宽：内部 span 不能把父容器撑开。
+      '.dbe-label-wrap{position:relative;display:block;flex:0 1 auto;min-width:0;max-width:var(--dbe-label-cap,none);overflow:hidden}',
+      '.dbe-label{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '.dbe-label[data-marquee="true"]{text-overflow:clip}',
+      '.dbe-label-track{display:inline-flex;white-space:nowrap;will-change:transform}',
+      // 每份复制自带右侧留白，配合 translateX(-50%) 得到无缝循环。
+      '.dbe-label-copy{display:inline-block;padding-right:28px}',
+      '.dbe-label[data-marquee="true"] .dbe-label-track{animation:dbe-marquee var(--dbe-marquee-duration,6s) linear infinite}',
+      '@keyframes dbe-marquee{from{transform:translateX(0)}to{transform:translateX(-50%)}}',
+      '@media (prefers-reduced-motion:reduce){.dbe-label[data-marquee="true"] .dbe-label-track{animation:none}.dbe-label[data-marquee="true"]{text-overflow:ellipsis}}',
+      // 隐藏量具：绝对定位 + 不换行，scrollWidth 就是文本的自然宽度。
+      '.dbe-label-probe{position:absolute;left:0;top:0;visibility:hidden;pointer-events:none;white-space:nowrap}',
       '.dbe-chevron{display:inline-flex;color:var(--dsw-alias-label-caption);flex:none;transition:transform .12s}',
       '.dbe-chevron[data-open="true"]{transform:rotate(180deg)}',
       '.dbe-menu{position:fixed;z-index:10000;min-width:214px;padding:4px;border:.5px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-module-platform);box-shadow:0 10px 30px rgba(0,0,0,.14),0 2px 8px rgba(0,0,0,.08)}',
@@ -278,6 +289,16 @@ window.__ModuleLoader__.load({
       const [position, setPosition] = React.useState({ left: 0, bottom: 0 })
       const triggerRef = React.useRef(null)
       const menuRef = React.useRef(null)
+      const wrapRef = React.useRef(null)
+      const probeRef = React.useRef(null)
+      const capRef = React.useRef(null)
+      // 触发按钮文本的上限（px），由视口裁定：
+      // - 窄屏（移动端）：收窄到「PowerShell」的实测宽度，更长的文本跑马灯；
+      // - 宽屏（PC）：不设上限，长文本完整显示，只有被父容器真实挤压时才跑马灯。
+      const [powerShellWidth, setPowerShellWidth] = React.useState(0)
+      const [narrow, setNarrow] = React.useState(false)
+      const capPx = narrow ? powerShellWidth : 0
+      const [marquee, setMarquee] = React.useState({ on: false, duration: 6 })
 
       React.useEffect(() => {
         let alive = true
@@ -306,6 +327,67 @@ window.__ModuleLoader__.load({
           alive = false
         }
       }, [])
+
+      // 量一次「PowerShell」的宽度作为窄屏上限；字体/缩放变化时重量。
+      React.useLayoutEffect(() => {
+        const measureCap = () => {
+          const node = capRef.current
+          if (node === null) return
+          const width = node.scrollWidth
+          if (width > 0) setPowerShellWidth((previous) => (Math.abs(previous - width) < 1 ? previous : width))
+        }
+        measureCap()
+        if (typeof ResizeObserver !== 'function') return undefined
+        const observer = new ResizeObserver(measureCap)
+        observer.observe(document.documentElement)
+        return () => observer.disconnect()
+      }, [])
+
+      // 视口裁定：窄屏才收窄文本，宽屏让它完整显示。
+      React.useEffect(() => {
+        if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined
+        const query = window.matchMedia('(max-width: 639px)')
+        const onChange = (event) => setNarrow(event.matches)
+        setNarrow(query.matches)
+        if (typeof query.addEventListener === 'function') {
+          query.addEventListener('change', onChange)
+          return () => query.removeEventListener('change', onChange)
+        }
+        query.addListener(onChange)
+        return () => query.removeListener(onChange)
+      }, [])
+
+      // 当前模式与显示文本先算出来：下面的测量与渲染都要用。
+      const options = visibleOptions(wsl)
+      // 当前模式若不在可选列表里（例如 wsl 运行时掉线），退回第一个选项，避免下拉显示空白。
+      const value = options.some((option) => option.key === mode) ? mode : options[0].key
+      const current = OPTIONS.find((option) => option.key === value) ?? OPTIONS[0]
+      const label = optionLabel(t, current, wsl)
+
+      // 文本是否超出上限：超出才启用跑马灯，够宽就保持普通样式。
+      React.useLayoutEffect(() => {
+        const wrap = wrapRef.current
+        const probe = probeRef.current
+        if (wrap === null || probe === null) return undefined
+        const measure = () => {
+          const natural = probe.scrollWidth
+          const available = wrap.clientWidth
+          const overflows = natural > available + 1
+          // 速度恒定：约 36px/秒，最短 4 秒，避免短文本闪得太快。
+          const duration = Math.max(4, Math.round((natural / 36) * 10) / 10)
+          setMarquee((previous) =>
+            previous.on === overflows && previous.duration === duration ? previous : { on: overflows, duration },
+          )
+        }
+        measure()
+        if (typeof ResizeObserver !== 'function') {
+          window.addEventListener('resize', measure)
+          return () => window.removeEventListener('resize', measure)
+        }
+        const observer = new ResizeObserver(measure)
+        observer.observe(wrap)
+        return () => observer.disconnect()
+      }, [label, capPx])
 
       // 菜单位置：跟随触发按钮，向上展开；滚动/缩放时重新计算。
       React.useLayoutEffect(() => {
@@ -399,18 +481,11 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const options = visibleOptions(wsl)
-      // 当前模式若不在可选列表里（例如 wsl 运行时掉线），退回第一个选项，避免下拉显示空白。
-      const value = options.some((option) => option.key === mode) ? mode : options[0].key
-      const current = OPTIONS.find((option) => option.key === value) ?? OPTIONS[0]
-      const label = optionLabel(t, current, wsl)
-
       const choose = (key) => {
         setOpen(false)
         if (key === value) return
         void run(key)
       }
-
       return h(
         'span',
         { className: 'dbe' },
@@ -428,9 +503,35 @@ window.__ModuleLoader__.load({
             onClick: () => setOpen(!open),
           },
           h('span', { className: 'dbe-trigger-icon' }, h(current.icon, {})),
-          h('span', { className: 'dbe-label' }, label),
+          h(
+            'span',
+            {
+              className: 'dbe-label-wrap',
+              ref: wrapRef,
+              style: capPx > 0 ? { '--dbe-label-cap': `${capPx}px` } : undefined,
+            },
+            h(
+              'span',
+              {
+                className: 'dbe-label',
+                'data-marquee': String(marquee.on),
+                style: { '--dbe-marquee-duration': `${marquee.duration}s` },
+              },
+              h(
+                'span',
+                { className: 'dbe-label-track' },
+                h('span', { className: 'dbe-label-copy' }, label),
+                // 第二份用于无缝循环；无障碍层面隐藏，避免读屏重复。
+                marquee.on ? h('span', { className: 'dbe-label-copy', 'aria-hidden': 'true' }, label) : null,
+              ),
+            ),
+            // 不可见量具：给出文本的自然宽度，不受父容器裁剪影响。
+            h('span', { className: 'dbe-label-probe', ref: probeRef, 'aria-hidden': 'true' }, label),
+          ),
           h('span', { className: 'dbe-chevron', 'data-open': String(open) }, h(ChevronGlyph, {})),
         ),
+        // 只用于测量「PowerShell」宽度，不参与可见布局。
+        h('span', { className: 'dbe-label-probe', ref: capRef, 'aria-hidden': 'true' }, t('mode.pwsh')),
         open
           ? h(Floating, null, h(
               'div',
