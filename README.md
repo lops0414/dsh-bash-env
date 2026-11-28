@@ -114,6 +114,37 @@ DeepSeek Harness 的 Windows 终端插件：在输入框「完全权限」右侧
 - bash 会话的 `visible.pwsh === false` 是**正常**（已按要求隐藏），`known.pwsh === true` 表示它仍在服务层存在、切回即可恢复；
 - 如果**切回 PowerShell 之后**仍是 `visible.pwsh === false`，说明有一条本插件撤销不了的限制，日志会给出明确提示，需完整重启 DSH。
 
+**（3）旧实例注册的 `bash` 会让“切走”失效。** `tools.register` 的 disposer 锚定在注册时的 `agent.ctx` 上：插件热重载换实例后，旧实例注册的 `bash` 工具仍然挂在 Agent 上，而新实例手里没有它的 disposer——于是模型工具目录里一直有 `bash`，切到 PowerShell 也删不掉。
+
+现在把所有注册（bash 工具、system prompt section、隐藏 pwsh 的 restrict）按 `sessionId` 记进进程级注册表，并在两处做对账：
+
+- 挂载前先撤销该会话的遗留注册，避免重复注册；
+- 每次 `applyAgent` 检查 drift：模式已是 PowerShell 但 `view.visible` 里还有 `bash`，就按会话撤销遗留注册并写 warn。
+
+因此“切到 PowerShell 但工具目录里只有 bash”这类漂移会被自动清理。
+
+### 手动验证某个会话的切换
+
+`POST /plugins/dsh-bash-env/session-mode`，body：
+
+```json
+{"session":"session-49c1bbdf-…","mode":"bash"}
+```
+
+它走的是和输入框选择器**完全相同**的 `/terminal` 命令，返回切换后的实际视图：
+
+```json
+{"ok":true,"mode":"bash","visible":{"bash":true,"pwsh":false},"registrations":3}
+```
+
+切回：
+
+```json
+{"ok":true,"mode":"pwsh","visible":{"bash":false,"pwsh":true},"registrations":0}
+```
+
+`registrations` 是该会话名下仍登记的注册数，切回 PowerShell 后应为 `0`。
+
 ### 后台任务
 
 自定义 `bash` 工具支持 `run_in_background: true`，和官方 bash 工具使用同一套 jobs：
@@ -359,6 +390,8 @@ node --check client.js
 - 设置开关即时生效（进程级共享状态，无需重启插件）
 - 选择器状态路由可用：`GET /plugins/dsh-bash-env/terminal-state?session=<id>` 返回 `{"mode":"bash","scope":"session"}`
 - Agent 诊断路由可用：`GET /plugins/dsh-bash-env/agents` 返回每个在线 Agent 的模式与 `bash`/`pwsh` 可见性
+- 会话切换路由可用：`POST /plugins/dsh-bash-env/session-mode` 与选择器同路径，返回切换后 `visible` 与 `registrations`
+- 真实往返（问题会话 `session-49c1bbdf…`）：`bash` → `visible {bash:true, pwsh:false}`、`registrations:3`；再切回 `pwsh` → `visible {bash:false, pwsh:true}`、`registrations:0`
 - 同一进程内多会话并存时，模式互不影响：pwsh 会话 `bash:false`、`pwsh:true`；bash 会话 `bash:true`、`pwsh` 被隐藏（`visible:false`，`known:true`）
 - Git Bash ↔ PowerShell 往返切换实测：切换后工具目录即时更新，切回 PowerShell 时 `pwsh` 恢复可用，无需重启 DSH
 - 设置读写可用：`GET/POST /plugins/dsh-bash-env/settings`

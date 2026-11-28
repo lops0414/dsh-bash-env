@@ -98,44 +98,45 @@ function idOf(agent) {
 }
 
 /**
- * 进程级的 restrict 撤销函数登记表。
+ * 进程级的“会话注册表”：记录本插件在该会话名下注册过的所有 disposer
+ * （bash 工具、system prompt section、隐藏 pwsh 的限制）。
  *
- * restrict 是匿名限制，只能靠它返回的 disposer 撤销。把它按 sessionId 记在
- * globalThis 上，插件换实例 / Agent 重建之后仍然能找到并撤销，避免 pwsh 被
- * 一条谁也解不开的旧限制永久隐藏。
+ * 为什么要放在 globalThis 而不是普通变量：
+ * tools.register / restrict / systemPrompt.section 的 disposer 锚定在调用时的 ctx
+ * 上（即 agent.ctx）。插件一旦热重载换实例，旧实例的 disposer 就不再被我们持有，
+ * 但那些注册仍然挂在 Agent 上——于是出现“切到 PowerShell 了，bash 却还在工具目录里”
+ * 或者“pwsh 被旧限制永久隐藏”。按 sessionId 记住它们，新实例也能撤销。
  */
-const RESTRICTION_KEY = Symbol.for('dsh-bash-env.restrictions')
+const SESSION_REGISTRY_KEY = Symbol.for('dsh-bash-env.sessionRegistrations')
 
-function restrictionRegistry() {
-  if (globalThis[RESTRICTION_KEY] === undefined) globalThis[RESTRICTION_KEY] = new Map()
-  return globalThis[RESTRICTION_KEY]
+function sessionRegistry() {
+  if (globalThis[SESSION_REGISTRY_KEY] === undefined) globalThis[SESSION_REGISTRY_KEY] = new Map()
+  return globalThis[SESSION_REGISTRY_KEY]
 }
 
-function trackRestriction(sessionId, dispose) {
+function trackRegistration(sessionId, dispose) {
   if (typeof dispose !== 'function' || sessionId.length === 0) return
-  const registry = restrictionRegistry()
+  const registry = sessionRegistry()
   const set = registry.get(sessionId) ?? new Set()
   set.add(dispose)
   registry.set(sessionId, set)
 }
 
-function dropRestriction(sessionId, dispose) {
-  if (typeof dispose !== 'function') return
-  try {
-    dispose()
-  } catch {
-    // 所属 fiber 可能已经销毁，限制随之消失。
-  }
-  const registry = restrictionRegistry()
+function untrackRegistration(sessionId, dispose) {
+  const registry = sessionRegistry()
   const set = registry.get(sessionId)
   if (set === undefined) return
   set.delete(dispose)
   if (set.size === 0) registry.delete(sessionId)
 }
 
-/** 撤销某个会话名下所有已知限制；返回撤销的条数。 */
-function releaseRestrictionsFor(sessionId) {
-  const registry = restrictionRegistry()
+/**
+ * 撤销某个会话名下所有仍登记的注册（任意插件实例注册的都算）。
+ * @returns 实际撤销成功的条数。
+ */
+function releaseSessionRegistrations(sessionId) {
+  if (sessionId.length === 0) return 0
+  const registry = sessionRegistry()
   const set = registry.get(sessionId)
   if (set === undefined) return 0
   registry.delete(sessionId)
@@ -145,10 +146,15 @@ function releaseRestrictionsFor(sessionId) {
       dispose()
       released += 1
     } catch {
-      // 限制可能已随 Agent 销毁。
+      // 所属 fiber 可能已销毁，注册随之消失。
     }
   }
   return released
+}
+
+/** 该会话名下已登记的注册数量（诊断用）。 */
+function sessionRegistrationCount(sessionId) {
+  return sessionRegistry().get(sessionId)?.size ?? 0
 }
 
 /**
@@ -274,6 +280,12 @@ export function apply(ctx) {
   }
 
   const unmountBash = (record) => {
+    const sessionId = record.sessionId ?? ''
+    // 先按会话撤销所有登记过的注册（可能是旧插件实例注册的），再清理本记录里的引用。
+    const released = releaseSessionRegistrations(sessionId)
+    if (released > 0) {
+      ctx.logger.warn(`dsh-bash-env: 撤销了 ${released} 条 Git Bash 注册（会话 ${sessionId}）。`)
+    }
     const failures = []
     const attempt = (label, dispose) => {
       if (typeof dispose !== 'function') return
@@ -283,9 +295,6 @@ export function apply(ctx) {
         failures.push(`${label}: ${String(error)}`)
       }
     }
-    attempt('restriction', () => {
-      if (record.restriction !== undefined) dropRestriction(record.sessionId ?? '', record.restriction)
-    })
     attempt('section', record.section)
     attempt('tool', record.toolDispose)
     if (failures.length > 0) {
@@ -301,7 +310,11 @@ export function apply(ctx) {
     const Base = await ensureBase()
     const defineTool = await ensureDefineTool()
     const bashPath = await ensureBashPath()
-    record.sessionId = idOf(agent)
+    const sessionId = idOf(agent)
+    record.sessionId = sessionId
+    // 挂载前先清掉该会话可能遗留的旧注册（旧实例遗留的 bash 工具/限制），
+    // 否则会出现重复注册或“切走了 bash 却还在”的漂移。
+    releaseSessionRegistrations(sessionId)
     if (record.toolDefinition === undefined) {
       // 关键：在独立的 shell 隔离域里实例化官方执行器。直接放在 agent.ctx 上会
       // 撞上宿主已注册的 pwsh shell（service "shell" has been registered）。
@@ -322,14 +335,15 @@ export function apply(ctx) {
       })
     }
     record.toolDispose = agent.ctx.tools.register(record.toolDefinition)
+    trackRegistration(sessionId, record.toolDispose)
     // Git Bash 模式下从工具目录里隐藏 pwsh。
-    // restrict 是匿名限制、只能靠这条 disposer 撤销，所以额外登记到进程级注册表：
+    // restrict 是匿名限制、只能靠这条 disposer 撤销，所以同样登记到进程级注册表：
     // 换插件实例、Agent 重建之后仍能按 sessionId 找到并撤销，避免出现
     // “切回 PowerShell 却再也看不到 pwsh”的死限制。
     try {
       const dispose = agent.ctx.tools.restrict({ deny: ['pwsh'] })
       record.restriction = dispose
-      trackRestriction(idOf(agent), dispose)
+      trackRegistration(sessionId, dispose)
     } catch (error) {
       // 预设里没有 pwsh（例如最小化预设）时会报 unknown global tool，此时无需隐藏。
       ctx.logger.debug?.(`dsh-bash-env: 无需隐藏 pwsh：${String(error)}`)
@@ -340,6 +354,7 @@ export function apply(ctx) {
         order: 1010,
         text: () => BASH_RULE,
       })
+      trackRegistration(sessionId, record.section)
     } catch (error) {
       ctx.logger.warn(`dsh-bash-env: 无法添加 Git Bash 提示：${String(error)}`)
     }
@@ -362,10 +377,10 @@ export function apply(ctx) {
       return
     }
     const sessionId = idOf(agent)
-    const released = releaseRestrictionsFor(sessionId)
+    const released = releaseSessionRegistrations(sessionId)
     const after = tools.view(agent)
     if (after.visible.has('pwsh')) {
-      ctx.logger.warn(`dsh-bash-env: 撤销了 ${released} 条遗留的 pwsh 限制，pwsh 已恢复（会话 ${sessionId}）。`)
+      ctx.logger.warn(`dsh-bash-env: 撤销了 ${released} 条遗留注册，pwsh 已恢复（会话 ${sessionId}）。`)
     } else {
       ctx.logger.warn(
         `dsh-bash-env: pwsh 仍被一条本插件无法撤销的限制隐藏（会话 ${sessionId}）。请完整重启 DSH 以清理旧实例留下的限制。`,
@@ -386,7 +401,15 @@ export function apply(ctx) {
     if (record.busy === true) return false
     const desired = modeOf(agent)
     if (record.mode === desired) {
-      // 即使模式已一致，也检查一次 pwsh 是否被遗留限制藏住。
+      // 模式已一致也可能残留旧实例注册的 bash 工具：实测 drift 会表现为
+      // “明明切到 PowerShell，模型工具目录里仍有 bash”。
+      const sessionId = idOf(agent)
+      const view = ctx.get('tools')?.view?.(agent)
+      const staleBash = desired === 'pwsh' && view?.visible.has('bash') === true
+      if (staleBash) {
+        const released = releaseSessionRegistrations(sessionId)
+        ctx.logger.warn(`dsh-bash-env: 清理了 ${released} 条残留注册，bash 已从工具目录移除（会话 ${sessionId}）。`)
+      }
       if (desired === 'pwsh') ensurePwshVisible(agent)
       return true
     }
@@ -787,6 +810,53 @@ export function apply(ctx) {
     ctx.effect(() => {
       const disposers = [
         webServer.register({
+          // 与会话选择器等价的切换入口（同一个 /terminal 命令），
+          // 便于脚本/排障直接验证某个会话的切换是否真的生效。
+          path: '/plugins/dsh-bash-env/session-mode',
+          handler: (request, response) => {
+            if (request.method !== 'POST') {
+              response.statusCode = 405
+              response.setHeader('allow', 'POST')
+              response.end()
+              return
+            }
+            void readJsonBody(request)
+              .then(async (body) => {
+                const sessionId = typeof body?.session === 'string' ? body.session : ''
+                const mode = body?.mode === 'bash' ? 'bash' : body?.mode === 'pwsh' ? 'pwsh' : undefined
+                if (sessionId.length === 0 || mode === undefined) {
+                  sendJson(response, 400, { ok: false, error: '需要 { session, mode: "bash" | "pwsh" }' })
+                  return
+                }
+                const agent = ctx.agents.get(sessionId)
+                if (agent === undefined) {
+                  sendJson(response, 409, { ok: false, error: `会话不在线：${sessionId}` })
+                  return
+                }
+                const commands = ctx.get('commands')
+                if (commands === undefined) {
+                  sendJson(response, 500, { ok: false, error: 'commands 服务不可用' })
+                  return
+                }
+                await commands.execute(agent, `/terminal ${mode}`, [], new AbortController().signal)
+                await applyAgent(agent)
+                const view = ctx.get('tools')?.view?.(agent)
+                sendJson(response, 200, {
+                  ok: true,
+                  mode: modeOf(agent),
+                  visible: view === undefined ? null : {
+                    bash: view.visible.has('bash'),
+                    pwsh: view.visible.has('pwsh'),
+                  },
+                  registrations: sessionRegistrationCount(sessionId),
+                })
+              })
+              .catch((error) => {
+                sendJson(response, 500, { ok: false, error: error instanceof Error ? error.message : String(error) })
+              })
+          },
+        }),
+        webServer.register({
           // 诊断：每个在线 Agent 的终端模式、记录状态与实际工具可见性。
           path: '/plugins/dsh-bash-env/agents',
           handler: (request, response) => {
@@ -822,6 +892,7 @@ export function apply(ctx) {
                 storedSession: state.sessions[sessionId] ?? null,
                 recordMode: record?.mode ?? null,
                 recordBusy: record?.busy === true,
+                registrations: sessionRegistrationCount(sessionId),
                 visible,
                 known,
               }
