@@ -453,9 +453,26 @@ Error: tool "bash" is already registered in this scope
 
 ```text
 wsl  → visible {bash:true, pwsh:false}   bash 工具: uname -s = Linux, pwd = /mnt/d/contribute/dsh-bash-env
-bash → visible {bash:true, pwsh:false}   （冲突时是 WSL 在跑，见上）
-pwsh → visible {bash:true, pwsh:true}    （对方 bash 仍在时；本插件不做改名以外的干预）
+bash → visible {bash:true, pwsh:false}   bash 工具: uname -s = MINGW64_NT-10.0-22631, MSYSTEM = MINGW64
+pwsh → visible {bash:false, pwsh:true}   pwsh 工具: 5.1.22621.6133
 ```
+
+三种模式往返切换都验证通过（`bash → wsl → bash`、`pwsh → bash → pwsh`）。
+
+### 踩过的坑：缓存的工具定义会跨模式泄漏
+
+第一版在 `record.toolDefinition` 上缓存了工具定义，切模式时没有作废。于是：
+
+```text
+选 Git Bash → 拿到的却是 WSL 执行器
+  uname -s 返回 Linux
+  WSL_DISTRO_NAME = Ubuntu-26.04
+  甚至出现 wsl-shift 的 LD_PRELOAD 垫片崩溃：Bus error (core dumped) mkdir
+```
+
+但同一台机器上直接跑探测到的 `D:\Apps\Git\bin\bash.exe` 是正常的 `MINGW64_NT-10.0-22631`——这说明问题不在路径探测，而在复用了上一次模式的执行器。
+
+修复：记录当前缓存属于哪种模式（`record.toolMode`），切模式时清空 `toolDefinition`；同时补一条对账——`bash` 模式却看不到 `bash`（注册丢了、被外部 restrict、旧实例撤销）就重新挂载。
 
 > 排障提醒：在 WSL 模式下用 `curl` 访问 `127.0.0.1:<DSH 端口>` 会得到 `Empty reply from server`，从 Windows 侧请求则正常返回 200。别把它误判成宿主挂了。
 
