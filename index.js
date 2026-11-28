@@ -280,7 +280,7 @@ export const name = 'dsh-bash-env'
 export function apply(ctx) {
   const state = loadState()
   const shared = sharedSettings(state.pwshUtf8)
-  /** @type {Map<object, { mode?: 'bash'|'pwsh'|'wsl', toolDefinition?: object, toolDispose?: () => void, restriction?: () => void, section?: () => void, busy?: boolean }>} */
+  /** @type {Map<object, { mode?: 'bash'|'pwsh'|'wsl', toolMode?: 'bash'|'wsl', toolDefinition?: object, toolDispose?: () => void, restriction?: () => void, section?: () => void, pwshSection?: () => void, conflict?: boolean, busy?: boolean }>} */
   const records = new Map()
   let basePromise
   let defineToolPromise
@@ -415,6 +415,11 @@ export function apply(ctx) {
     record.section = undefined
     record.toolDispose = undefined
     record.pwshSection = undefined
+    // 关键：缓存下来的工具定义属于上一种模式，必须作废。
+    // 曾经因为没清这里，切过 WSL 再切回 Git Bash 时复用了 WSL 的执行器，
+    // 表现为「选了 Git Bash，uname -s 却是 Linux」。
+    record.toolDefinition = undefined
+    record.toolMode = undefined
     record.mode = 'pwsh'
   }
 
@@ -482,7 +487,7 @@ export function apply(ctx) {
     // 挂载前先清掉该会话可能遗留的旧注册（旧实例遗留的 bash 工具/限制），
     // 否则会出现重复注册或“切走了 bash 却还在”的漂移。
     releaseSessionRegistrations(sessionId)
-    if (record.toolDefinition === undefined) {
+    if (record.toolDefinition === undefined || record.toolMode !== 'bash') {
       // 关键：在独立的 shell 隔离域里实例化官方执行器。直接放在 agent.ctx 上会
       // 撞上宿主已注册的 pwsh shell（service "shell" has been registered）。
       const isolated = agent.ctx.isolate('shell')
@@ -500,6 +505,7 @@ export function apply(ctx) {
         timeoutMs: state.timeoutMs,
         onWarning: (message) => ctx.logger.warn(`dsh-bash-env: ${message}`),
       })
+      record.toolMode = 'bash'
     }
     registerOwnTool(agent, record, record.toolDefinition, sessionId)
     // Git Bash 模式下从工具目录里隐藏 pwsh。
@@ -551,6 +557,7 @@ export function apply(ctx) {
     }
     const definition = await api.createTool({ ctx: isolated, agent })
     record.toolDefinition = definition
+    record.toolMode = 'wsl'
     // WSL 模式下 `bash` 本来就该存在：如果对方已自己注册（独立模式），
     // 就直接用它的，本插件不再重复注册，也不报错。
     registerOwnTool(agent, record, definition, sessionId)
@@ -631,8 +638,36 @@ export function apply(ctx) {
         ensurePwshVisible(agent)
         ensurePwshRule(agent, record)
       }
+      // bash 模式却看不到 bash：说明注册丢了（冲突、旧实例撤销、外部 restrict），
+      // 这里补一次挂载，避免会话变成“什么都不能执行”。
+      if (desired === 'bash' && view?.visible.has('bash') !== true) {
+        record.busy = true
+        try {
+          await mountBash(agent, record)
+        } catch (error) {
+          ctx.logger.warn(`dsh-bash-env: 补挂 Git Bash 失败（会话 ${sessionId}）：${String(error)}`)
+        } finally {
+          record.busy = false
+        }
+      }
+      // 同上：wsl 模式却看不到 bash，也补一次挂载。
+      if (desired === 'wsl' && view?.visible.has('bash') !== true && wslStatus().ready === true) {
+        record.busy = true
+        try {
+          await mountWsl(agent, record)
+        } catch (error) {
+          ctx.logger.warn(`dsh-bash-env: 补挂 WSL 失败，已降级 PowerShell（会话 ${sessionId}）：${String(error)}`)
+          record.mode = 'pwsh'
+          record.toolDefinition = undefined
+          record.toolMode = undefined
+          ensurePwshVisible(agent)
+          ensurePwshRule(agent, record)
+        } finally {
+          record.busy = false
+        }
+      }
       // WSL 运行时中途失效：降级为 PowerShell，保留会话选择以便恢复。
-      if (desired === 'wsl' && wslStatus().ready !== true) {
+      if (desired === 'wsl' && wslStatus().ready !== true && record.mode === 'wsl') {
         unmountBash(record)
         record.mode = 'pwsh'
         ensurePwshVisible(agent)
@@ -653,6 +688,8 @@ export function apply(ctx) {
           // WSL 未就绪：降级为 PowerShell，保留会话里选择的 wsl，等它就绪后再切回来。
           ctx.logger.warn(`dsh-bash-env: WSL 模式不可用，已降级为 PowerShell：${String(error)}`)
           record.mode = 'pwsh'
+          record.toolDefinition = undefined
+          record.toolMode = undefined
           ensurePwshVisible(agent)
           ensurePwshRule(agent, record)
           return false
