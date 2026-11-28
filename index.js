@@ -265,7 +265,11 @@ export function apply(ctx) {
       })
     }
     record.toolDispose = agent.ctx.tools.register(record.toolDefinition)
-    record.restriction = agent.ctx.tools.restrict({ deny: ['pwsh'] })
+    // 注意：这里**不再**用 tools.restrict 隐藏 pwsh。
+    // restrict 是一条匿名限制，只能由当时的 disposer 撤销；插件重载/记录丢失后
+    // 它就变成谁也解不开的死限制，导致切回 PowerShell 时 pwsh 工具永久消失。
+    // 现在 pwsh 在 Git Bash 模式下保持可见，但由 tools.guard 拒绝并给出指引，
+    // 这样切回 PowerShell 时一定能拿到可用的 pwsh。
     try {
       record.section = agent.ctx.systemPrompt.section({
         name: 'dsh-bash-env/gitbash',
@@ -519,7 +523,7 @@ export function apply(ctx) {
         return '当前会话的终端是 PowerShell，`bash` 工具不可用：请改用 `pwsh` 工具执行命令。如果确实需要 Git Bash，请让用户在输入框旁的选择器里切换到 Git Bash。'
       }
       if (exec.name === 'pwsh' && mode === 'bash') {
-        return '此会话已切换到 Git Bash，pwsh 不可用。'
+        return '当前会话的终端是 Git Bash，`pwsh` 工具不可用：请改用 `bash` 工具执行命令。如果确实需要 PowerShell，请让用户在输入框旁的选择器里切换回 PowerShell。'
       }
       return undefined
     }),
@@ -700,11 +704,16 @@ export function apply(ctx) {
             const agents = ctx.agents.list().map((agent) => {
               const sessionId = idOf(agent)
               let visible
+              let known
               try {
                 const view = tools?.view?.(agent)
                 visible = view === undefined ? null : {
                   bash: view.visible.has('bash'),
                   pwsh: view.visible.has('pwsh'),
+                }
+                known = view === undefined ? null : {
+                  bash: view.knownNames.has('bash'),
+                  pwsh: view.knownNames.has('pwsh'),
                 }
               } catch (error) {
                 visible = { error: String(error) }
@@ -718,6 +727,7 @@ export function apply(ctx) {
                 recordMode: record?.mode ?? null,
                 recordBusy: record?.busy === true,
                 visible,
+                known,
               }
             })
             sendJson(response, 200, { global: state.global, defaultMode: state.defaultMode, agents })

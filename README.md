@@ -70,29 +70,39 @@ DeepSeek Harness 的 Windows 终端插件：在输入框「完全权限」右侧
 
 状态保存在 `$DSH_HOME/dsh-bash-env/state.json`，重启后按会话恢复。
 
-### 切到 PowerShell 后模型还在报 Git Bash？
+### 切到 PowerShell 后拿不到 `pwsh` 工具？
 
-曾经出现过的症状：在会话里用输入框旁的选中器切到 **PowerShell**，之后模型每次调用 `bash` 都被拒，报
+曾经出现过的两个症状：
 
-```text
-Error: Git Bash 尚未为此会话启用。请用输入框旁的终端选择器切换到 Git Bash。
-```
+1. 用选中器切到 **PowerShell** 后，模型每次调用 `bash` 都被拒，报「Git Bash 尚未为此会话启用」；
+2. 更严重的一种：切到 PowerShell 后 `bash` 被拒，但 `pwsh` 工具**根本没出现**，终端彻底不可用。
 
-原因不是状态没写进去，而是**拒绝逻辑取错了 Agent**：`tools.guard` 里用 `ctx.agents.currentInitiator()` 判断“当前是哪个会话”，同一进程里开着多个会话/子 Agent 时它会指向另一个 Agent，那个 Agent 恰好是 PowerShell 模式，于是把真正处于 Git Bash 模式的会话的 `bash` 调用也拦了。
+原因有两个，都已修复：
 
-已修复：
+**（1）拒绝逻辑取错了 Agent。** `tools.guard` 里原本用 `ctx.agents.currentInitiator()` 判断“当前是哪个会话”，同一进程里开着多个会话/子 Agent 时它会指向另一个 Agent，那个 Agent 恰好是 PowerShell 模式，于是把真正处于 Git Bash 模式的会话的 `bash` 调用也拦了。
+现在改用这次调用自己的 `exec.agent`（取不到才回退 `currentInitiator`）。
 
-- 改用这次调用自己的 `exec.agent`（取不到才回退 `currentInitiator`）；
-- 拒绝文案改成可操作的说法：「当前会话的终端是 PowerShell，`bash` 工具不可用：请改用 `pwsh` 工具…」；
+**（2）用 `tools.restrict` 隐藏 `pwsh` 会留下解不开的死限制。** `restrict` 是一条匿名限制，只能由当时返回的 disposer 撤销。插件重载、Agent 重建、记录丢失之后，这条 `deny: ['pwsh']` 谁也解不开——于是切回 PowerShell 时 `pwsh` 永久不可见。
+现在**不再用 restrict 隐藏 pwsh**：
+
+- Git Bash 模式：注册本插件的 `bash` 工具；`pwsh` 保持可见，但由 guard 拒绝并提示「请改用 bash」；
+- PowerShell 模式：撤销 `bash` 工具；`pwsh` 正常可用。
+
+代价是 Git Bash 模式下工具列表里仍然能看到 `pwsh`（调用会被引导到 `bash`），换来的是**切回 PowerShell 一定拿得到 `pwsh`**，不会再出现终端彻底不可用。
+
+另外两个配套修复：
+
 - 增加兜底对账：`tools/change` / `app-boot/config-reload` 后重新对齐所有 Agent，撤销失败会写 warn 而不是静默吞掉；
-- 新增只读诊断路由 `GET /plugins/dsh-bash-env/agents`，列出每个在线 Agent 的模式、存储值、记录状态和 `bash`/`pwsh` 是否可见。
+- 新增只读诊断路由 `GET /plugins/dsh-bash-env/agents`，列出每个在线 Agent 的模式、存储值、记录状态，以及 `bash`/`pwsh` 的 `visible`（限制后可见）与 `known`（限制前存在）。
 
 诊断输出示例（同一进程里两条会话，模式互不影响）：
 
 ```json
-{"sessionId":"session-ec23…","mode":"pwsh","storedSession":"pwsh","recordMode":"pwsh","visible":{"bash":false,"pwsh":true}}
-{"sessionId":"session-49c1…","mode":"bash","storedSession":"bash","recordMode":"bash","visible":{"bash":true,"pwsh":false}}
+{"sessionId":"session-ec23…","mode":"pwsh","storedSession":"pwsh","recordMode":"pwsh","visible":{"bash":false,"pwsh":true},"known":{"bash":false,"pwsh":true}}
+{"sessionId":"session-49c1…","mode":"bash","storedSession":"bash","recordMode":"bash","visible":{"bash":true,"pwsh":true},"known":{"bash":true,"pwsh":true}}
 ```
+
+`visible.pwsh === false` 而 `known.pwsh === true` 就说明存在一条解不开的 restrict——这正是旧版本的 bug 特征；新版不会再产生它。
 
 ### 后台任务
 
@@ -339,7 +349,8 @@ node --check client.js
 - 设置开关即时生效（进程级共享状态，无需重启插件）
 - 选择器状态路由可用：`GET /plugins/dsh-bash-env/terminal-state?session=<id>` 返回 `{"mode":"bash","scope":"session"}`
 - Agent 诊断路由可用：`GET /plugins/dsh-bash-env/agents` 返回每个在线 Agent 的模式与 `bash`/`pwsh` 可见性
-- 同一进程内多会话并存时，模式互不影响：pwsh 会话 `bash:false`，bash 会话 `bash:true`
+- 同一进程内多会话并存时，模式互不影响：pwsh 会话 `bash:false`、`pwsh:true`；bash 会话 `bash:true`，且 `pwsh` 仍 `known:true`
+- 双向验证：bash 模式调 `bash` 正常、调 `pwsh` 得到引导式拒绝；切回 pwsh 后 `pwsh` 立即恢复可用
 - 设置读写可用：`GET/POST /plugins/dsh-bash-env/settings`
 - 路径检测可用：`GET /plugins/dsh-bash-env/detect?path=<abs bash.exe>` 返回 `{"ok":true,"path":"D:\\Apps\\Git\\bin\\bash.exe"}`
 - 设置页已注册到 `settings.section`，标签为「Git Bash 终端」
