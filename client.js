@@ -106,8 +106,10 @@ window.__ModuleLoader__.load({
       '.dbe-label{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
       '.dbe-label[data-marquee="true"]{text-overflow:clip}',
       '.dbe-label-track{display:inline-flex;white-space:nowrap;will-change:transform}',
-      // 每份复制自带右侧留白，配合 translateX(-50%) 得到无缝循环。
-      '.dbe-label-copy{display:inline-block;padding-right:28px}',
+      '.dbe-label-copy{display:inline-block}',
+      // 每份复制自带右侧留白，配合 translateX(-50%) 得到无缝循环；
+      // 只在跑马灯启用时加，避免普通状态下多出一段空白把按钮撑宽。
+      '.dbe-label[data-marquee="true"] .dbe-label-copy{padding-right:28px}',
       '.dbe-label[data-marquee="true"] .dbe-label-track{animation:dbe-marquee var(--dbe-marquee-duration,6s) linear infinite}',
       '@keyframes dbe-marquee{from{transform:translateX(0)}to{transform:translateX(-50%)}}',
       '@media (prefers-reduced-motion:reduce){.dbe-label[data-marquee="true"] .dbe-label-track{animation:none}.dbe-label[data-marquee="true"]{text-overflow:ellipsis}}',
@@ -371,8 +373,11 @@ window.__ModuleLoader__.load({
         if (wrap === null || probe === null) return undefined
         const measure = () => {
           const natural = probe.scrollWidth
-          const available = wrap.clientWidth
-          const overflows = natural > available + 1
+          // 只按视口裁定，跟容器实测宽度无关，避免「收窄→重测→更难判断」的反馈循环：
+          // - 窄屏（移动端）：以「PowerShell」的实测宽度为基准，PowerShell / Git Bash 天生不滚动，
+          //   比它长的（WSL Ubuntu-26.04）才滚动；
+          // - 宽屏（PC）：永不滚动，完整显示，极端情况下退回省略号。
+          const overflows = narrow && powerShellWidth > 0 && natural > powerShellWidth + 2
           // 速度恒定：约 36px/秒，最短 4 秒，避免短文本闪得太快。
           const duration = Math.max(4, Math.round((natural / 36) * 10) / 10)
           setMarquee((previous) =>
@@ -387,7 +392,7 @@ window.__ModuleLoader__.load({
         const observer = new ResizeObserver(measure)
         observer.observe(wrap)
         return () => observer.disconnect()
-      }, [label, capPx])
+      }, [label, capPx, narrow, powerShellWidth])
 
       // 菜单位置：跟随触发按钮，向上展开；滚动/缩放时重新计算。
       React.useLayoutEffect(() => {
@@ -508,7 +513,9 @@ window.__ModuleLoader__.load({
             {
               className: 'dbe-label-wrap',
               ref: wrapRef,
-              style: capPx > 0 ? { '--dbe-label-cap': `${capPx}px` } : undefined,
+              // 只有真的在滚动时才收窄宽度；否则保持内容宽度，
+              // 免得 PowerShell / Git Bash 右边多出一段空白把按钮撑宽。
+              style: marquee.on && capPx > 0 ? { '--dbe-label-cap': `${capPx}px` } : undefined,
             },
             h(
               'span',
@@ -525,13 +532,13 @@ window.__ModuleLoader__.load({
                 marquee.on ? h('span', { className: 'dbe-label-copy', 'aria-hidden': 'true' }, label) : null,
               ),
             ),
-            // 不可见量具：给出文本的自然宽度，不受父容器裁剪影响。
-            h('span', { className: 'dbe-label-probe', ref: probeRef, 'aria-hidden': 'true' }, label),
           ),
+          // 两个不可见量具都放在按钮内部：继承 13px 字号，且不受裁剪影响。
+          // probe 给出当前文本的自然宽度，cap 给出「PowerShell」的宽度基准。
+          h('span', { className: 'dbe-label-probe', ref: probeRef, 'aria-hidden': 'true' }, label),
           h('span', { className: 'dbe-chevron', 'data-open': String(open) }, h(ChevronGlyph, {})),
+          h('span', { className: 'dbe-label-probe', ref: capRef, 'aria-hidden': 'true' }, t('mode.pwsh')),
         ),
-        // 只用于测量「PowerShell」宽度，不参与可见布局。
-        h('span', { className: 'dbe-label-probe', ref: capRef, 'aria-hidden': 'true' }, t('mode.pwsh')),
         open
           ? h(Floating, null, h(
               'div',
