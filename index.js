@@ -674,7 +674,15 @@ export function apply(ctx) {
     }
   })
 
-  // 双保险：restrict 负责“看不到”，guard 负责“就算调用也拒绝”。
+  // 双保险：restrict 负责“看不到”，guard 负责兜底。
+  //
+  // 实测发现：会话长时间使用 Git Bash 后，即使在 PowerShell 模式下工具清单里已经没有
+  // `bash`，模型仍会凭上下文惯性发起 `bash` 调用（日志里 request/header 明确没有 bash，
+  // tool/call 里却写出 bash）。纯拒绝会让这个会话彻底没法干活。
+  // 因此这里改成“能救就救”：PowerShell 模式下若 `pwsh` 可用，则把这次 bash 调用
+  // 转成 pwsh 执行（参数同名，可直接复用），由 tools/execute 改写工具名。
+  const fallbackCalls = new WeakSet()
+
   ctx.effect(() =>
     ctx.tools.guard((exec) => {
       if (exec.name !== 'bash' && exec.name !== 'pwsh') return undefined
@@ -684,12 +692,47 @@ export function apply(ctx) {
       if (agent === undefined) return undefined
       const mode = modeOf(agent)
       if (exec.name === 'bash' && mode !== 'bash') {
-        return '本会话没有 `bash` 工具：当前终端是 PowerShell，`bash` 已从工具清单移除。请改用 `pwsh` 工具执行命令，不要重试 `bash`；若确实需要 Git Bash，请让用户在输入框旁的选择器里切换。'
+        const view = ctx.get('tools')?.view?.(agent)
+        if (view?.visible.has('pwsh') === true) {
+          // 放行，交给 tools/execute 改写成 pwsh。
+          fallbackCalls.add(exec)
+          return undefined
+        }
+        return '本会话没有 `bash` 工具，`pwsh` 也不可用：无法执行命令。请如实告诉用户，不要重试。'
       }
       if (exec.name === 'pwsh' && mode === 'bash') {
         return '本会话没有 `pwsh` 工具：当前终端是 Git Bash。请改用 `bash` 工具执行命令，不要重试 `pwsh`；若确实需要 PowerShell，请让用户在输入框旁的选择器里切换。'
       }
       return undefined
+    }),
+  )
+
+  // 把误用的 bash 调用透明地转成 pwsh 执行。名字在 dispatchToolBody 里是当场解析的，
+  // 所以在这里改 exec.name 就能命中 pwsh 工具；参数结构（command/description/timeoutMs/workdir）一致。
+  const fallbackExecuted = new WeakSet()
+
+  ctx.effect(() =>
+    ctx.on('tools/execute', (exec, next) => {
+      if (exec.name === 'bash' && fallbackCalls.has(exec)) {
+        fallbackCalls.delete(exec)
+        exec.name = 'pwsh'
+        fallbackExecuted.add(exec)
+      }
+      return next()
+    }),
+  )
+
+  // 在结果前面加一行说明，让模型和用户都知道这次其实是 pwsh 跑的。
+  ctx.effect(() =>
+    ctx.on('tools/post-execute', (exec, result, next) => {
+      if (exec.name !== 'pwsh' || !fallbackExecuted.has(exec)) return next()
+      fallbackExecuted.delete(exec)
+      const note = {
+        type: 'text',
+        text: '[dsh-bash-env] 本会话终端是 PowerShell：这次 `bash` 调用已改用 `pwsh` 执行。以后请直接使用 `pwsh` 工具。',
+      }
+      const content = Array.isArray(result?.content) ? [note, ...result.content] : [note]
+      return { kind: 'accept', content }
     }),
   )
 

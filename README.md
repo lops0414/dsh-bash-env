@@ -123,19 +123,38 @@ DeepSeek Harness 的 Windows 终端插件：在输入框「完全权限」右侧
 
 因此“切到 PowerShell 但工具目录里只有 bash”这类漂移会被自动清理。
 
-**（4）模型会惯性调用已经不存在的 `bash`。** 会话中途切换时，前面几轮上下文里还留着“本会话用 Git Bash”的记录，模型会继续调用 `bash`，收到拒绝后仍可能重试，看起来就像“切换没生效”。
+**（5）真正的原因：模型会凭上下文惯性发起清单里不存在的 `bash` 调用。**
 
-现在切换的两个方向都会写入对应的系统提示段：
-
-- Git Bash 模式：`dsh-bash-env/gitbash`，声明 `pwsh` 不存在；
-- PowerShell 模式：`dsh-bash-env/pwsh`，声明 **`bash` 不存在、不要重试**，并提示若 `pwsh` 返回“未知工具”就如实告知用户。
-
-拒绝文案也改成强调“本会话没有该工具”，避免模型误以为“工具还在只是被禁用”：
+这条是跨会话实测出来的（用 `dsh-cross-session-message` 直接问当事会话，再比对宿主侧日志）：
 
 ```text
-Error: 本会话没有 `bash` 工具：当前终端是 PowerShell，`bash` 已从工具清单移除。
-       请改用 `pwsh` 工具执行命令，不要重试 `bash`；…
+session 日志 request/header（宿主发给模型的工具清单，seq=5708）：
+  tools = [..., pwsh, read, ...]   bash=false  pwsh=true
+
+同一会话 tool/call（模型实际发出的调用）：
+  seq=5741  name=bash  {"command":"uname -s; pwd", ...}
+  seq=5759  name=bash  {"command":"$PSVersionTable.PSVersion.ToString(); Get-Location"}
 ```
+
+也就是：**工具目录早就没有 `bash` 了，是模型自己写出了 `bash`**。该会话历史里 `bash` 调用 270 次、`pwsh` 只有 20 次，模型被自己的历史带偏；它还会照着“我看到的工具”这种不可靠的自我描述回答“pwsh 不存在”，让排查方向被误导。
+
+旧行为是直接拒绝，于是这类会话彻底没法干活。现在的处理：
+
+- PowerShell 模式下，若 `pwsh` 可用，则把这次误用的 `bash` 调用**透明地转成 `pwsh` 执行**（`tools/execute` 阶段改写工具名，两者参数结构一致）；
+- 结果最前面加一行说明：`[dsh-bash-env] 本会话终端是 PowerShell：这次 bash 调用已改用 pwsh 执行。以后请直接使用 pwsh 工具。`
+- 只有当 `pwsh` 确实不可用时才拒绝。
+
+实测（同一会话，模型发出的名字仍是 `bash`）：
+
+```text
+tool/call  name=bash  {"command":"Write-Output ('verify-note ' + (Get-Location).Path)"}
+
+tool/result content:
+  [dsh-bash-env] 本会话终端是 PowerShell：这次 `bash` 调用已改用 `pwsh` 执行。……
+  verify-note C:\Users\xiaoy\Documents\deepseek-harness\default-workspace
+```
+
+即：**名字错也能真的执行**，会话不再是死路。
 
 ### 手动验证某个会话的切换
 
@@ -419,6 +438,8 @@ node --check client.js
 - 会话切换路由可用：`POST /plugins/dsh-bash-env/session-mode` 与选择器同路径，返回切换后 `visible` 与 `registrations`
 - 真实往返（问题会话 `session-49c1bbdf…`）：`bash` → `visible {bash:true, pwsh:false}`、`registrations:3`；再切回 `pwsh` → `visible {bash:false, pwsh:true}`、`registrations:1`（仅剩 PowerShell 提示段）
 - 切换后系统提示带有对应终端说明（Git Bash 模式声明无 `pwsh`，PowerShell 模式声明无 `bash`）
+- 跨会话实测（`session-49c1bbdf…`）：`request/header` 显示 `bash=false, pwsh=true`，而模型仍发出 `bash` 调用 → 由兜底转成 `pwsh`，返回 `verify-note C:\Users\xiaoy\Documents\deepseek-harness\default-workspace` 并附带说明行
+- 同一会话真实证明：模型发出的工具名与宿主实际执行的工具可以不同，兜底生效后命令确实执行
 - 同一进程内多会话并存时，模式互不影响：pwsh 会话 `bash:false`、`pwsh:true`；bash 会话 `bash:true`、`pwsh` 被隐藏（`visible:false`，`known:true`）
 - Git Bash ↔ PowerShell 往返切换实测：切换后工具目录即时更新，切回 PowerShell 时 `pwsh` 恢复可用，无需重启 DSH
 - 设置读写可用：`GET/POST /plugins/dsh-bash-env/settings`
