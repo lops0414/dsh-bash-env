@@ -369,6 +369,28 @@ if ( if ȱ
 | 输入框选 **PowerShell** → 原生 `pwsh` 的 `Get-Content` 读 UTF-8 文件 | UTF-8 | 本插件的 `subprocess.spawn` argv 注入 + 设置开关 |
 | 输入框选 **PowerShell** → 语法错误（ParserError）的 stderr | UTF-8 | 本插件的 stderr 读取层 GBK 回退 |
 | 在 `bash` 工具里再调用 `powershell.exe` / `cmd.exe` / `python` | UTF-8 | 本插件的 `chcp 65001` + locale |
+| 任何一侧调用 `wsl.exe` | UTF-8 | 本插件注入 `WSL_UTF8=1` |
+
+#### wsl.exe 的乱码
+
+`wsl.exe` 默认按 **UTF-16LE** 输出，被 UTF-8 解码后中文必乱；社区常见的土办法 `| tr -d '\0'` 只对 ASCII 有效，中文照样坏。
+
+正解是给 `wsl.exe` 设置环境变量 `WSL_UTF8=1`，让它直接输出 UTF-8。本插件在两条路径都注入了：
+
+- 自定义 `bash` 工具的 `spawnSpec.env`；
+- 原生 `pwsh` 的 `subprocess.spawn`（在 PowerShell 里调 `wsl.exe` 同样受益）。
+
+实测（不用再写 `tr -d '\0'`）：
+
+```text
+$ wsl.exe --list --online | head -4
+以下是可安装的有效分发的列表。
+使用“wsl.exe --install <Distro>”安装。
+
+NAME                            FRIENDLY NAME
+```
+
+Git Bash 与 PowerShell 两种模式都验证通过。
 
 > 旧截图里出现 `Linux`、`bash 5.1.16` 和乱码，那是第一版误把 `C:\Windows\System32\bash.exe`（WSL 启动器）当成 Git Bash 的旧结果。
 > 现在探测顺序会跳过 `System32`/`SysWOW64`/`WindowsApps`，并优先使用 `git.exe` 推导出的 `<Git>\bin\bash.exe`。
@@ -440,6 +462,7 @@ node --check client.js
 - 切换后系统提示带有对应终端说明（Git Bash 模式声明无 `pwsh`，PowerShell 模式声明无 `bash`）
 - 跨会话实测（`session-49c1bbdf…`）：`request/header` 显示 `bash=false, pwsh=true`，而模型仍发出 `bash` 调用 → 由兜底转成 `pwsh`，返回 `verify-note C:\Users\xiaoy\Documents\deepseek-harness\default-workspace` 并附带说明行
 - 同一会话真实证明：模型发出的工具名与宿主实际执行的工具可以不同，兜底生效后命令确实执行
+- `wsl.exe` 中文：注入 `WSL_UTF8=1` 后，`wsl.exe --list --online` 在 Git Bash 与 PowerShell 两侧都输出可读中文，无需 `tr -d '\0'`
 - 同一进程内多会话并存时，模式互不影响：pwsh 会话 `bash:false`、`pwsh:true`；bash 会话 `bash:true`、`pwsh` 被隐藏（`visible:false`，`known:true`）
 - Git Bash ↔ PowerShell 往返切换实测：切换后工具目录即时更新，切回 PowerShell 时 `pwsh` 恢复可用，无需重启 DSH
 - 设置读写可用：`GET/POST /plugins/dsh-bash-env/settings`

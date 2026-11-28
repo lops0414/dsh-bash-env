@@ -616,6 +616,11 @@ export function apply(ctx) {
       const inner = wrapper[UTF8_ORIGINAL]
       const isPwsh = isPwshArgv(spec?.argv)
       let effective = spec
+      if (isPwsh) {
+        // wsl.exe 默认输出 UTF-16LE；WSL_UTF8=1 让它输出 UTF-8，
+        // 这样在 PowerShell 里调用 wsl 也不会出现中文乱码。
+        effective = { ...effective, env: { ...effective.env, WSL_UTF8: '1' } }
+      }
       if (shared.pwshUtf8 === true && isPwsh) {
         const index = spec.argv.indexOf('-Command') + 1
         const payload = spec.argv[index]
@@ -628,7 +633,7 @@ export function apply(ctx) {
           const argv = spec.argv.slice()
           // 拼在同一行，PowerShell 的错误行号不会因此偏移。
           argv[index] = PS_UTF8_PREAMBLE + payload
-          effective = { ...spec, argv }
+          effective = { ...effective, argv }
         }
       }
       const handle = inner.call(this, effective)

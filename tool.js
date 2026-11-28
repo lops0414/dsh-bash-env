@@ -142,6 +142,9 @@ export function createBashTool({ Base, defineTool, ctx, bashPath, timeoutMs = DE
           LC_CTYPE: 'C.UTF-8',
           PYTHONUTF8: '1',
           PYTHONIOENCODING: 'utf-8',
+          // wsl.exe 默认输出 UTF-16LE（中文会变成乱码，需要 tr -d '\0' 之类的土办法）。
+          // WSL_UTF8=1 让它改输出 UTF-8，pipe/重定向都正常。
+          WSL_UTF8: '1',
         },
       }
     }
