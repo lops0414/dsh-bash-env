@@ -1,6 +1,6 @@
 {
   "name": "dsh-bash-env",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
   "type": "module",
   "description": "DeepSeek Harness 插件：在 Windows 上按会话或全局把终端切换到 Git Bash（MSYS2）。一个插件卡片，输入框旁提供终端选择器；全局替换会明确警告。",

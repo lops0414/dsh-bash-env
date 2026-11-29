@@ -212,6 +212,22 @@ function wslStatus() {
 const BASH_ENV_HANDSHAKE = '__DSH_BASH_ENV__'
 
 /**
+ * 对外握手里的插件版本。
+ *
+ * 直接读本包 package.json，不再手写一份：这两处曾经各自写死（package.json 2.0.0、
+ * 握手 2.1.0），升级后无从判断到底哪个才是真实版本。读取失败（例如插件被单文件
+ * 打包、拿不到 package.json）时退回字面量，握手本身不因此失效。
+ */
+const PACKAGE_VERSION = (() => {
+  try {
+    const manifest = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
+    return typeof manifest?.version === 'string' && manifest.version.length > 0 ? manifest.version : '2.1.0'
+  } catch {
+    return '2.1.0'
+  }
+})()
+
+/**
  * 订阅 dsh-wsl-shift 的 ready 变化。
  *
  * 两个插件谁先加载不确定：这里做成幂等的“谁先到谁订阅”，
@@ -248,7 +264,7 @@ function publishHandshake() {
     globalThis[BASH_ENV_HANDSHAKE] = {
       api: 1,
       active: true,
-      version: '2.1.0',
+      version: PACKAGE_VERSION,
       ownsTerminal: true,
       modes: ['pwsh', 'bash', 'wsl'],
     }
