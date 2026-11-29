@@ -459,6 +459,33 @@ window.__ModuleLoader__.load({
         if (open) menuRef.current?.querySelector('button')?.focus()
       }, [open])
 
+      // 菜单打开期间轻量轮询终端状态。
+      // dsh-wsl-shift 的就绪比页面晚是常态（拉 WSL、装 hook 都要时间），只读一次的话
+      // 用户得重开面板才看得到 WSL 选项。这里只在菜单打开时每 2 秒探一次，关闭即停，
+      // 不打开菜单就没有任何后台请求。
+      React.useEffect(() => {
+        if (!open) return undefined
+        let alive = true
+        let timer
+        const poll = async () => {
+          try {
+            const result = await terminal.status()
+            if (!alive || !result.ok) return
+            const parsed = parseStatus(result.text)
+            if (parsed !== null) setMode(parsed.mode)
+            if (result.wsl !== undefined) setWsl(result.wsl)
+          } catch {
+            // 轮询失败保留上一次状态，下一拍再试。
+          }
+          if (alive) timer = setTimeout(poll, 2000)
+        }
+        poll()
+        return () => {
+          alive = false
+          clearTimeout(timer)
+        }
+      }, [open])
+
       const run = async (key) => {
         setBusy(true)
         setError('')

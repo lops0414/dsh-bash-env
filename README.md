@@ -409,7 +409,7 @@ Git Bash 与 PowerShell 两种模式都验证通过。
 | Git Bash | `bash`（本插件注册） | Git Bash / MSYS2 |
 | WSL | `bash`（dsh-wsl-shift 提供的定义） | WSL 发行版内 |
 
-WSL 选项**仅在 `dsh-wsl-shift` 就绪时出现**，标签带发行版名（例如 `WSL Ubuntu-26.04`）；就绪状态由 `/plugins/dsh-bash-env/terminal-state` 的 `wsl` 字段驱动，异步就绪也会自动刷新。
+WSL 选项**仅在 `dsh-wsl-shift` 就绪时出现**，标签带发行版名（例如 `WSL Ubuntu-26.04`）；就绪状态由 `/plugins/dsh-bash-env/terminal-state` 的 `wsl` 字段驱动。菜单打开期间每 2 秒轮询一次，所以对方晚就绪时不必重开面板或刷新页面——打开菜单后最多两秒 WSL 选项就会出现；菜单关闭即停止轮询，不开菜单不产生任何后台请求。
 
 ### 握手
 
