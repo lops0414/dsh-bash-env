@@ -87,7 +87,7 @@ DeepSeek Harness 的 Windows 终端插件：在输入框「完全权限」右侧
 `pwsh` 仍然必须从 Git Bash 模式的工具目录里消失，所以新版继续用 restrict 隐藏它，但加了**两层可恢复性**：
 
 1. **进程级撤销登记表**：每次 `restrict` 都按 `sessionId` 记录 disposer 到 `globalThis`，插件换实例、Agent 重建后仍能撤销；
-2. **切回时自愈**：切到 PowerShell 时检查 `tools.view(agent)`；如果 `pwsh` 存在但被隐藏（`visible.pwsh === false && known.pwsh === true`），就调用该会话登记过的所有 disposer，再检查一次。成功会写 warn 说明撤销了几条；仍失败则明确要求重启 DSH。
+2. **切回时自愈**：切到 PowerShell 时用 `ctx.tools.get('pwsh', agent)` 检查可见性（0.3.0 移除了 `tools.view`，而 `get` 两代都有），如果 `pwsh` 看不到、且本会话确实挂过 `deny: ['pwsh']`，就调用该会话登记过的所有 disposer，再检查一次。成功会写 warn 说明撤销了几条；仍失败则明确要求重启 DSH。
 
 最终行为：
 
@@ -100,18 +100,18 @@ DeepSeek Harness 的 Windows 终端插件：在输入框「完全权限」右侧
 
 - guard 改用这次调用自己的 `exec.agent`（取不到才回退 `currentInitiator`），修掉“取错会话导致误拒”；
 - `tools/change` / `app-boot/config-reload` 后重新对齐所有 Agent，撤销失败写 warn 而不是静默吞掉；
-- 新增只读诊断路由 `GET /plugins/dsh-bash-env/agents`，给出 `visible`（限制后可见）与 `known`（限制前存在）。
+- 新增只读诊断路由 `GET /plugins/dsh-bash-env/agents`，给出每个会话的 `visible`（限制后可见）与 `registrations`（仍登记的注册数）。
 
 诊断输出示例（同一进程里两条会话，模式互不影响）：
 
 ```json
-{"sessionId":"session-ec23…","mode":"pwsh","storedSession":"pwsh","recordMode":"pwsh","visible":{"bash":false,"pwsh":true},"known":{"bash":false,"pwsh":true}}
-{"sessionId":"session-49c1…","mode":"bash","storedSession":"bash","recordMode":"bash","visible":{"bash":true,"pwsh":false},"known":{"bash":true,"pwsh":true}}
+{"sessionId":"session-ec23…","mode":"pwsh","storedSession":"pwsh","recordMode":"pwsh","visible":{"bash":false,"pwsh":true}}
+{"sessionId":"session-49c1…","mode":"bash","storedSession":"bash","recordMode":"bash","visible":{"bash":true,"pwsh":false}}
 ```
 
 判读：
 
-- bash 会话的 `visible.pwsh === false` 是**正常**（已按要求隐藏），`known.pwsh === true` 表示它仍在服务层存在、切回即可恢复；
+- bash 会话的 `visible.pwsh === false` 是**正常**（已按要求隐藏），切回 PowerShell 后 `ctx.tools.get('pwsh', agent)` 会重新解析出它；
 - 如果**切回 PowerShell 之后**仍是 `visible.pwsh === false`，说明有一条本插件撤销不了的限制，日志会给出明确提示，需完整重启 DSH。
 
 **（3）旧实例注册的 `bash` 会让“切走”失效。** `tools.register` 的 disposer 锚定在注册时的 `agent.ctx` 上：插件热重载换实例后，旧实例注册的 `bash` 工具仍然挂在 Agent 上，而新实例手里没有它的 disposer——于是模型工具目录里一直有 `bash`，切到 PowerShell 也删不掉。
@@ -119,7 +119,7 @@ DeepSeek Harness 的 Windows 终端插件：在输入框「完全权限」右侧
 现在把所有注册（bash 工具、system prompt section、隐藏 pwsh 的 restrict）按 `sessionId` 记进进程级注册表，并在两处做对账：
 
 - 挂载前先撤销该会话的遗留注册，避免重复注册；
-- 每次 `applyAgent` 检查 drift：模式已是 PowerShell 但 `view.visible` 里还有 `bash`，就按会话撤销遗留注册并写 warn。
+- 每次 `applyAgent` 检查 drift：模式已是 PowerShell 但 `ctx.tools.get('bash', agent)` 仍能看到 `bash`，就按会话撤销遗留注册并写 warn。
 
 因此“切到 PowerShell 但工具目录里只有 bash”这类漂移会被自动清理。
 
@@ -138,23 +138,14 @@ session 日志 request/header（宿主发给模型的工具清单，seq=5708）�
 
 也就是：**工具目录早就没有 `bash` 了，是模型自己写出了 `bash`**。该会话历史里 `bash` 调用 270 次、`pwsh` 只有 20 次，模型被自己的历史带偏；它还会照着“我看到的工具”这种不可靠的自我描述回答“pwsh 不存在”，让排查方向被误导。
 
-旧行为是直接拒绝，于是这类会话彻底没法干活。现在的处理：
+旧行为是直接拒绝，于是这类会话彻底没法干活。**0.2.2-rc.5 及更早**会把它改名成 `pwsh` 继续执行（`tools/execute` 阶段改写工具名）；**0.3.0 起不再可行**——`tools/execute` 拿到的 `exec.definition` 在 prepare 阶段就已固定，改名不会重新解析工具。因此现在改为**明确拒绝 + 指路**：
 
-- PowerShell 模式下，若 `pwsh` 可用，则把这次误用的 `bash` 调用**透明地转成 `pwsh` 执行**（`tools/execute` 阶段改写工具名，两者参数结构一致）；
-- 结果最前面加一行说明：`[dsh-bash-env] 本会话终端是 PowerShell：这次 bash 调用已改用 pwsh 执行。以后请直接使用 pwsh 工具。`
-- 只有当 `pwsh` 确实不可用时才拒绝。
+- PowerShell 模式下误调 `bash` → `Error: 本会话终端是 PowerShell，没有 bash 工具。请改用 pwsh 工具执行命令，不要重试 bash。`
+- Git Bash 模式下误调 `pwsh` → 提示改用 `bash`，并说明可以让用户在选择器里切换。
 
-实测（同一会话，模型发出的名字仍是 `bash`）：
+结果不会再“静默失败”，也不会再尝试无法成立的改名。手动换会话的工具目录仍是最快的兜底。
 
-```text
-tool/call  name=bash  {"command":"Write-Output ('verify-note ' + (Get-Location).Path)"}
-
-tool/result content:
-  [dsh-bash-env] 本会话终端是 PowerShell：这次 `bash` 调用已改用 `pwsh` 执行。……
-  verify-note C:\Users\xiaoy\Documents\deepseek-harness\default-workspace
-```
-
-即：**名字错也能真的执行**，会话不再是死路。
+> 历史记录（0.2.2-rc.5 实测，行为已不适用于 0.3.0）：同一会话里模型发出 `bash` 调用，被改写成 `pwsh` 执行并返回 `verify-note …`，当时证明“名字错也能真的执行”。
 
 ### 手动验证某个会话的切换
 
@@ -163,6 +154,8 @@ tool/result content:
 ```json
 {"session":"session-49c1bbdf-…","mode":"bash"}
 ```
+
+> 0.3.0 起 WebServer 路由默认要求认证：这条会改变会话状态的写路由保持默认（浏览器登录 Cookie 或 `/connect` 换到的 API 凭据）。只读的 `GET /agents`、`/terminal-state`、`/detect` 与 `GET /settings` 已声明 `auth: 'anonymous'`，本机 curl 即可读。
 
 它走的是和输入框选择器**完全相同**的 `/terminal` 命令，返回切换后的实际视图：
 
@@ -228,7 +221,7 @@ D:\contribute\dsh-bash-env
 
 - Windows 10/11；
 - 已安装 [Git for Windows](https://gitforwindows.org/)；
-- DSH `>= 0.2.2-rc.1`。
+- DSH `>= 0.2.2-rc.5`（0.3.0-rc.2 上已验证；可见性判断统一走 `ctx.tools.get`，两代通用）。
 
 ### bash.exe 探测顺序（没有硬编码任何机器路径）
 

@@ -473,15 +473,23 @@ export function apply(ctx) {
   }
 
   /**
- * 注册本插件自己的工具，并对“同名工具已被别的插件注册”给出明确诊断。
- *
- * 实测冲突：dsh-wsl-shift 在独立模式下也会注册名为 `bash` 的工具，
- * 与本插件的 Git Bash 工具撞名，宿主抛 `tool "bash" is already registered in this scope`。
- * 这条错误以前会让人以为“切换坏了”，所以这里转成可操作的提示。
- */
+   * 某个工具在该 Agent 眼里是否可见。
+   *
+   * 0.3.0 移除了 `ctx.tools.view(agent)`（只剩私有 `visible()`/`names()`），公开 API 是
+   * `ctx.tools.get(name, scope)`；0.2.2-rc.5 同样有 `get`，所以统一走它，一份代码兼容两代。
+   * 用可选链是必要的：拿不到工具服务时只影响诊断与补挂，不影响已有注册。
+   */
+  const visibleTool = (agent, name) => ctx.get('tools')?.get?.(name, agent) !== undefined
+
+  /**
+   * 注册本插件自己的工具，并对“同名工具已被别的插件注册”给出明确诊断。
+   *
+   * 实测冲突：dsh-wsl-shift 在独立模式下也会注册名为 `bash` 的工具，
+   * 与本插件的 Git Bash 工具撞名，宿主抛 `tool "bash" is already registered in this scope`。
+   * 这条错误以前会让人以为“切换坏了”，所以这里转成可操作的提示。
+   */
   const registerOwnTool = (agent, record, definition, sessionId) => {
-    const view = ctx.get('tools')?.view?.(agent)
-    if (view?.visible.has('bash') === true) {
+    if (visibleTool(agent, 'bash')) {
       ctx.logger.warn(
         `dsh-bash-env: 会话 ${sessionId} 里已有别的插件注册的 \`bash\` 工具（很可能是 dsh-wsl-shift 独立模式），` +
           '本插件不再重复注册。请重载或重启 dsh-wsl-shift，让它检测到 __DSH_BASH_ENV__ 握手后退出独立模式。',
@@ -543,6 +551,9 @@ export function apply(ctx) {
     try {
       const dispose = agent.ctx.tools.restrict({ deny: ['pwsh'] })
       record.restriction = dispose
+      // 记住“本会话挂过 pwsh 限制”：切回 PowerShell 时据此判断要不要抢救 pwsh，
+      // 避免把预设本来就没有 pwsh 的会话也一起清理（0.3.0 没有 knownNames 可查）。
+      record.everRestricted = true
       trackRegistration(sessionId, dispose)
     } catch (error) {
       // 预设里没有 pwsh（例如最小化预设）时会报 unknown global tool，此时无需隐藏。
@@ -594,6 +605,7 @@ export function apply(ctx) {
     try {
       const dispose = agent.ctx.tools.restrict({ deny: ['pwsh'] })
       record.restriction = dispose
+      record.everRestricted = true
       trackRegistration(sessionId, dispose)
     } catch (error) {
       ctx.logger.debug?.(`dsh-bash-env: WSL 模式无需隐藏 pwsh：${String(error)}`)
@@ -614,22 +626,18 @@ export function apply(ctx) {
   /**
    * 切回 PowerShell 时，确保 pwsh 真的回到工具目录。
    *
-   * 如果它存在却被限制挡住（`visible.pwsh === false && known.pwsh === true`），
-   * 说明有遗留的 restrict：撤销本会话登记过的所有限制再检查一次。
+   * `ctx.tools.get('pwsh', agent)` 已按该 Agent 的 scope 解析过 shadow 与 restrict，
+   * 看不到就说明有遗留限制。只有本插件确实挂过限制的会话才撤销（`everRestricted`）：
+   * 否则会把预设本来就没有 pwsh（例如最小化预设）的会话也一并清理。
    */
-  const ensurePwshVisible = (agent) => {
+  const ensurePwshVisible = (agent, record) => {
     const tools = ctx.get('tools')
-    const view = tools?.view?.(agent)
-    if (view === undefined) return
-    if (view.visible.has('pwsh')) return
-    if (!view.knownNames.has('pwsh')) {
-      // 该 Agent 的预设本身就没有 pwsh（例如最小化预设），无从恢复。
-      return
-    }
+    if (tools === undefined || typeof tools.get !== 'function') return
+    if (tools.get('pwsh', agent) !== undefined) return
+    if (record?.everRestricted !== true) return
     const sessionId = idOf(agent)
     const released = releaseSessionRegistrations(sessionId)
-    const after = tools.view(agent)
-    if (after.visible.has('pwsh')) {
+    if (tools.get('pwsh', agent) !== undefined) {
       ctx.logger.warn(`dsh-bash-env: 撤销了 ${released} 条遗留注册，pwsh 已恢复（会话 ${sessionId}）。`)
     } else {
       ctx.logger.warn(
@@ -656,20 +664,19 @@ export function apply(ctx) {
       // 模式已一致也可能残留旧实例注册的 bash 工具：实测 drift 会表现为
       // “明明切到 PowerShell，模型工具目录里仍有 bash”。
       const sessionId = idOf(agent)
-      const view = ctx.get('tools')?.view?.(agent)
-      const staleBash = desired === 'pwsh' && view?.visible.has('bash') === true
+      const staleBash = desired === 'pwsh' && visibleTool(agent, 'bash')
       if (staleBash) {
         const released = releaseSessionRegistrations(sessionId)
         record.pwshSection = undefined
         ctx.logger.warn(`dsh-bash-env: 清理了 ${released} 条残留注册，bash 已从工具目录移除（会话 ${sessionId}）。`)
       }
       if (desired === 'pwsh') {
-        ensurePwshVisible(agent)
+        ensurePwshVisible(agent, record)
         ensurePwshRule(agent, record)
       }
       // bash 模式却看不到 bash：说明注册丢了（冲突、旧实例撤销、外部 restrict），
       // 这里补一次挂载，避免会话变成“什么都不能执行”。
-      if (desired === 'bash' && view?.visible.has('bash') !== true) {
+      if (desired === 'bash' && !visibleTool(agent, 'bash')) {
         record.busy = true
         try {
           await mountBash(agent, record)
@@ -680,7 +687,7 @@ export function apply(ctx) {
         }
       }
       // 同上：wsl 模式却看不到 bash，也补一次挂载。
-      if (desired === 'wsl' && view?.visible.has('bash') !== true && wslStatus().ready === true) {
+      if (desired === 'wsl' && !visibleTool(agent, 'bash') && wslStatus().ready === true) {
         record.busy = true
         try {
           await mountWsl(agent, record)
@@ -689,7 +696,7 @@ export function apply(ctx) {
           record.mode = 'pwsh'
           record.toolDefinition = undefined
           record.toolMode = undefined
-          ensurePwshVisible(agent)
+          ensurePwshVisible(agent, record)
           ensurePwshRule(agent, record)
         } finally {
           record.busy = false
@@ -708,7 +715,7 @@ export function apply(ctx) {
           record.mode = 'pwsh'
           record.toolDefinition = undefined
           record.toolMode = undefined
-          ensurePwshVisible(agent)
+          ensurePwshVisible(agent, record)
           ensurePwshRule(agent, record)
         } finally {
           record.busy = false
@@ -718,7 +725,7 @@ export function apply(ctx) {
       if (desired === 'wsl' && wslStatus().ready !== true && record.mode === 'wsl') {
         unmountBash(record)
         record.mode = 'pwsh'
-        ensurePwshVisible(agent)
+        ensurePwshVisible(agent, record)
         ensurePwshRule(agent, record)
         ctx.logger.warn(`dsh-bash-env: WSL 运行时不再就绪，会话 ${sessionId} 已降级为 PowerShell。`)
       }
@@ -742,12 +749,12 @@ export function apply(ctx) {
           record.mode = 'pwsh'
           record.toolDefinition = undefined
           record.toolMode = undefined
-          ensurePwshVisible(agent)
+          ensurePwshVisible(agent, record)
           ensurePwshRule(agent, record)
           return false
         }
       } else {
-        ensurePwshVisible(agent)
+        ensurePwshVisible(agent, record)
         ensurePwshRule(agent, record)
       }
       return true
@@ -969,19 +976,13 @@ export function apply(ctx) {
     }
   })
 
-  // 双保险：restrict 负责“看不到”，guard 负责兜底。
+  // restrict 负责“看不到”，guard 负责给模型一句能行动的说明。
   //
   // 实测发现：会话长时间使用 Git Bash 后，即使在 PowerShell 模式下工具清单里已经没有
-  // `bash`，模型仍会凭上下文惯性发起 `bash` 调用（日志里 request/header 明确没有 bash，
-  // tool/call 里却写出 bash）。纯拒绝会让这个会话彻底没法干活。
-  // 因此这里改成“能救就救”：PowerShell 模式下若 `pwsh` 可用，则把这次 bash 调用
-  // 转成 pwsh 执行（参数同名，可直接复用），由 tools/execute 改写工具名。
-  const fallbackCalls = new WeakSet()
-  /** 记下被判为“误用 bash”的那次执行，供 post-execute 加说明行。 */
-  const fallbackExecuted = new WeakSet()
-  /** exec → 该次调用的会话模式，供 tools/execute 判断是否允许改名。 */
-  const execModes = new WeakMap()
-
+  // `bash`，模型仍会凭上下文惯性发起 `bash` 调用。旧版本在这种情况下会把调用改名成
+  // `pwsh` 继续跑；0.3.0 起 `tools/execute` 拿到的 `exec.definition` 在 prepare 阶段
+  // 已经固定，改 `exec.name` 不会再重新解析工具，这条救火路径不再成立。
+  // 因此这里改为：明确拒绝 + 告诉模型改用哪个工具，避免它反复重试同一个名字。
   ctx.effect(() =>
     ctx.tools.guard((exec) => {
       if (exec.name !== 'bash' && exec.name !== 'pwsh') return undefined
@@ -990,55 +991,15 @@ export function apply(ctx) {
       const agent = exec.agent ?? ctx.agents.currentInitiator()
       if (agent === undefined) return undefined
       const mode = modeOf(agent)
-      execModes.set(exec, mode)
-      // WSL 模式下 `bash` 是 dsh-wsl-shift 注册的合法工具，绝不改名、绝不拒绝。
+      // WSL 模式下 `bash` 是 dsh-wsl-shift 注册的合法工具，绝不拒绝。
       if (mode === 'wsl') return undefined
       if (exec.name === 'bash' && mode !== 'bash') {
-        const view = ctx.get('tools')?.view?.(agent)
-        if (view?.visible.has('pwsh') === true) {
-          // 放行，交给 tools/execute 改写成 pwsh。
-          fallbackCalls.add(exec)
-          return undefined
-        }
-        return '本会话没有 `bash` 工具，`pwsh` 也不可用：无法执行命令。请如实告诉用户，不要重试。'
+        return '本会话终端是 PowerShell，没有 `bash` 工具。请改用 `pwsh` 工具执行命令，不要重试 `bash`。'
       }
       if (exec.name === 'pwsh' && mode === 'bash') {
         return '本会话没有 `pwsh` 工具：当前终端是 Git Bash。请改用 `bash` 工具执行命令，不要重试 `pwsh`；若确实需要 PowerShell，请让用户在输入框旁的选择器里切换。'
       }
       return undefined
-    }),
-  )
-
-  // 把误用的 bash 调用透明地转成 pwsh 执行。名字在 dispatchToolBody 里是当场解析的，
-  // 所以在这里改 exec.name 就能命中 pwsh 工具；参数结构（command/description/timeoutMs/workdir）一致。
-  ctx.effect(() =>
-    ctx.on('tools/execute', (exec, next) => {
-      // 双保险：即使 guard 那侧判定有偏差，wsl 模式也绝不改名（那是 dsh-wsl-shift 的工具）。
-      if (fallbackCalls.has(exec)) {
-        const mode = execModes.get(exec) ?? (exec.agent === undefined ? undefined : modeOf(exec.agent))
-        if (exec.name === 'bash' && mode !== 'wsl') {
-          fallbackCalls.delete(exec)
-          exec.name = 'pwsh'
-          fallbackExecuted.add(exec)
-        } else {
-          fallbackCalls.delete(exec)
-        }
-      }
-      return next()
-    }),
-  )
-
-  // 在结果前面加一行说明，让模型和用户都知道这次其实是 pwsh 跑的。
-  ctx.effect(() =>
-    ctx.on('tools/post-execute', (exec, result, next) => {
-      if (exec.name !== 'pwsh' || !fallbackExecuted.has(exec)) return next()
-      fallbackExecuted.delete(exec)
-      const note = {
-        type: 'text',
-        text: '[dsh-bash-env] 本会话终端是 PowerShell：这次 `bash` 调用已改用 `pwsh` 执行。以后请直接使用 `pwsh` 工具。',
-      }
-      const content = Array.isArray(result?.content) ? [note, ...result.content] : [note]
-      return { kind: 'accept', content }
     }),
   )
 
@@ -1246,6 +1207,7 @@ export function apply(ctx) {
         webServer.register({
           // 与会话选择器等价的切换入口（同一个 /terminal 命令），
           // 便于脚本/排障直接验证某个会话的切换是否真的生效。
+          // 这会改变会话状态，保持 0.3.0 的默认要求（认证 + 内存 Peer）。
           path: '/plugins/dsh-bash-env/session-mode',
           handler: (request, response) => {
             if (request.method !== 'POST') {
@@ -1275,13 +1237,12 @@ export function apply(ctx) {
                 }
                 await commands.execute(agent, `/terminal ${mode}`, [], new AbortController().signal)
                 await applyAgent(agent)
-                const view = ctx.get('tools')?.view?.(agent)
                 sendJson(response, 200, {
                   ok: true,
                   mode: modeOf(agent),
-                  visible: view === undefined ? null : {
-                    bash: view.visible.has('bash'),
-                    pwsh: view.visible.has('pwsh'),
+                  visible: {
+                    bash: visibleTool(agent, 'bash'),
+                    pwsh: visibleTool(agent, 'pwsh'),
                   },
                   registrations: sessionRegistrationCount(sessionId),
                 })
@@ -1293,7 +1254,9 @@ export function apply(ctx) {
         }),
         webServer.register({
           // 诊断：每个在线 Agent 的终端模式、记录状态与实际工具可见性。
+          // 只读且只监听本机，声明匿名以免被 0.3.0 的默认认证拦掉；写路由仍要求认证。
           path: '/plugins/dsh-bash-env/agents',
+          auth: 'anonymous',
           handler: (request, response) => {
             if (request.method !== 'GET') {
               response.statusCode = 405
@@ -1301,20 +1264,13 @@ export function apply(ctx) {
               response.end()
               return
             }
-            const tools = ctx.get('tools')
             const agents = ctx.agents.list().map((agent) => {
               const sessionId = idOf(agent)
               let visible
-              let known
               try {
-                const view = tools?.view?.(agent)
-                visible = view === undefined ? null : {
-                  bash: view.visible.has('bash'),
-                  pwsh: view.visible.has('pwsh'),
-                }
-                known = view === undefined ? null : {
-                  bash: view.knownNames.has('bash'),
-                  pwsh: view.knownNames.has('pwsh'),
+                visible = {
+                  bash: visibleTool(agent, 'bash'),
+                  pwsh: visibleTool(agent, 'pwsh'),
                 }
               } catch (error) {
                 visible = { error: String(error) }
@@ -1330,14 +1286,15 @@ export function apply(ctx) {
                 conflict: record?.conflict === true,
                 registrations: sessionRegistrationCount(sessionId),
                 visible,
-                known,
               }
             })
             sendJson(response, 200, { global: state.global, defaultMode: state.defaultMode, wsl: wslStatus(), agents })
           },
         }),
         webServer.register({
+          // 面板读取的只读状态：匿名，否则 0.3.0 的默认认证会让选择器拿不到状态。
           path: '/plugins/dsh-bash-env/terminal-state',
+          auth: 'anonymous',
           resource: (request) => {
             const url = new URL(request.url)
             const sessionId = url.searchParams.get('session') ?? ''
@@ -1359,6 +1316,8 @@ export function apply(ctx) {
         }),
         webServer.register({
           path: '/plugins/dsh-bash-env/settings',
+          // 读设置与探测结果只读，匿名；保存设置改成 required，避免未认证的写。
+          auth: (request) => (request.method === 'GET' ? 'anonymous' : 'required'),
           handler: (request, response) => {
             if (request.method === 'GET') {
               sendJson(response, 200, { ok: true, settings: publicSettings(), detected: detectResult() })
@@ -1382,6 +1341,8 @@ export function apply(ctx) {
         }),
         webServer.register({
           path: '/plugins/dsh-bash-env/detect',
+          // 只读探测 Git Bash 路径：匿名，写设置仍要认证。
+          auth: 'anonymous',
           handler: (request, response) => {
             if (request.method !== 'GET') {
               response.statusCode = 405
