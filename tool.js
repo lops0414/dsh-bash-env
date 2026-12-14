@@ -247,24 +247,61 @@ function renderRemote(outcome) {
 }
 
 /**
+ * 本机没有可用 Git Bash 时的提示。
+ *
+ * 现在 bash 在所有终端模式下都注册（见 index.js），所以「PowerShell 模式 + 本机」
+ * 也可能调到它；此时必须给出可操作的错误，而不是静默退回 PowerShell。
+ */
+const MISSING_GIT_BASH = [
+  '本机未找到 Git Bash（MSYS2），无法在本地执行这条命令。',
+  '可以：① 在设置页里显式指定 Git Bash 路径；② 把本会话切到远端执行主机（bash 会在那台机器上以 POSIX bash 执行）；',
+  '③ 如果只需要 PowerShell，请改用 `pwsh` 工具。',
+].join('\n')
+
+/**
  * 生成一个注册到 Agent ctx 的 bash 工具定义。
  *
  * @param options.Base 官方 LocalBashExecutor 类（通过 loader.import 加载）。
  * @param options.defineTool 官方 defineTool。
  * @param options.ctx Agent 的 scoped Context。
- * @param options.bashPath Git Bash 的 bash.exe 路径。
+ * @param options.resolveBashPath 惰性解析本机 Git Bash 路径（找不到时抛错）。
+ * @param options.bashPath 已解析好的 Git Bash 路径（与 resolveBashPath 二选一）。
  * @param options.onWarning 需要记录但不暴露给模型的告警。
  */
-export function createBashTool({ Base, defineTool, ctx, bashPath, timeoutMs = DEFAULT_TIMEOUT_MS, onWarning }) {
+export function createBashTool({
+  Base,
+  defineTool,
+  ctx,
+  resolveBashPath,
+  bashPath,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  onWarning,
+}) {
+  /** 本次调用要用的 Git Bash 可执行文件；解析失败时换成可操作的说明。 */
+  const bashExecutable = async () => {
+    try {
+      const resolved = typeof resolveBashPath === 'function'
+        ? await resolveBashPath()
+        : bashPath
+      if (typeof resolved === 'string' && resolved.length > 0) return resolved
+      throw new Error('解析结果为空')
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error)
+      throw new Error(`${MISSING_GIT_BASH}\n（解析失败：${detail}）`)
+    }
+  }
+
   class GitBashLocal extends Base {
     async execute(spec) {
+      // 路径按调用解析：设置页改路径、或本机后来才装好 Git Bash，都不必等重挂工具。
+      const executable = await bashExecutable()
       // Windows 原生程序默认按控制台代码页（通常 936/GBK）输出中文。
       // 每次调用先切到 65001，让 cmd / powershell / python 等也输出 UTF-8；
       // POSIX 工具的 locale 由 spawnSpec 里的 LANG/LC_ALL 固定为 UTF-8。
       const prefix = process.platform === 'win32'
         ? 'chcp.com 65001 >/dev/null 2>&1 || true\n'
         : ''
-      return this.executeArgv(spec, [bashPath, '--noprofile', '--norc', '-c', prefix + spec.command])
+      return this.executeArgv(spec, [executable, '--noprofile', '--norc', '-c', prefix + spec.command])
     }
 
     spawnSpec(spec, argv, stdoutMaxBytes, signal) {

@@ -37,14 +37,16 @@ const BASH_RULE = [
 /**
  * 切回 PowerShell 后写进系统提示的规则。
  *
- * 会话中途切换时，模型上下文里往往还留着“本会话用 Git Bash”的旧印象，会惯性调用
- * 已经不存在的 `bash`。这条规则明确告诉它当前只有 `pwsh`，不要重试 `bash`。
+ * 会话中途切换时，模型上下文里往往还留着“本会话用 Git Bash”的旧印象。现在 `bash`
+ * 在所有终端模式下都可用（本机走 Git Bash），所以这条规则的重点变成：本机用 pwsh，
+ * 远端用 bash，且 pwsh 只在本机有效。
  */
 const PWSH_RULE = [
   '## Shell: PowerShell',
-  '- 当前会话的终端是 PowerShell：`bash` 工具**不存在**，不要再调用或重试 `bash`。',
-  '- 执行命令请使用 `pwsh` 工具；路径用 Windows 形式（`C:\\...`），环境变量用 `$env:NAME`。',
-  '- 如果 `pwsh` 调用返回“未知工具”，说明本会话的工具目录还没刷新：请如实告知用户，让用户重新发起一轮或新开会话，不要反复尝试 `bash`。',
+  '- 本会话的终端是 PowerShell：**本机**命令请用 `pwsh` 工具。',
+  '- `bash` 工具在这个模式下同样可用：本机调用时它用 Git Bash（MSYS2）执行；若会话已切到执行主机（远端），它在那台机器上以 POSIX bash 执行。',
+  '- `pwsh` 只在本机可用：会话选中远端主机时不要调用 `pwsh`，改用 `bash`。',
+  '- 如果某个工具报告“未知工具”，说明本会话的工具目录还没刷新：请如实告知用户，让用户重新发起一轮或新开会话。',
 ].join('\n')
 
 /** WSL 模式：命令在 Linux 里跑，文件工具仍用 Windows 路径。 */
@@ -54,6 +56,7 @@ const WSL_RULE = [
   '- 路径是 Linux 形式：会话工作区映射到 `/mnt/<盘符>/...`，例如 `C:\\a\\b` → `/mnt/c/a/b`；需要转换时用 `wslpath -w` / `wslpath -u`。',
   '- `read` / `write` / `edit` / `glob` / `grep` 这些文件工具仍然接收 Windows 路径（`D:\\...`），不要把 `/mnt/...` 传给它们。',
   '- 构建缓存已重定向到 /dev/shm；静态链接的程序（Go、musl）不会走加速，`/mnt` 访问会明显变慢。',
+  '- 本模式下的 `bash` 由 dsh-wsl-shift 提供，它没有声明执行主机支持：会话选中远端主机时调用 `bash` 会以 HOST_UNSUPPORTED 失败，需要先切回 `local` 主机。',
 ].join('\n')
 
 /**
@@ -453,27 +456,6 @@ export function apply(ctx) {
   }
 
   /**
-   * 切回 PowerShell 后补一条规则，告诉模型 `bash` 已经不存在。
-   *
-   * 会话中途切换时，模型上下文里还留着“本会话是 Git Bash”的旧印象，会惯性重试
-   * 已被移除的 `bash`。这条 section 让下一次请求就带上正确的终端说明。
-   */
-  const ensurePwshRule = (agent, record) => {
-    if (record.pwshSection !== undefined) return
-    try {
-      const dispose = agent.ctx.systemPrompt.section({
-        name: 'dsh-bash-env/pwsh',
-        order: 1010,
-        text: () => PWSH_RULE,
-      })
-      record.pwshSection = dispose
-      trackRegistration(idOf(agent), dispose)
-    } catch (error) {
-      ctx.logger.warn(`dsh-bash-env: 无法添加 PowerShell 提示：${String(error)}`)
-    }
-  }
-
-  /**
    * 某个工具在该 Agent 眼里是否可见。
    *
    * 0.3.0 移除了 `ctx.tools.view(agent)`（只剩私有 `visible()`/`names()`），公开 API 是
@@ -514,16 +496,30 @@ export function apply(ctx) {
     }
   }
 
-  const mountBash = async (agent, record) => {
+  /**
+   * 挂载本插件的 `bash` 工具，并施加该终端模式需要的东西。
+   *
+   * `bash` 现在在**所有终端模式**下都注册（这是「默认 pwsh + 选中远端主机」也有
+   * shell 可用的前提）。`variant` 是本会话的终端模式，只影响两件事：
+   *
+   * - 是否隐藏 `pwsh`：`bash` 模式隐藏；`pwsh` 模式必须保留（两者并存）；
+   * - 系统提示段落写哪一份。
+   *
+   * 工具本身两种模式完全一致：本地调用一律走 Git Bash（pwsh 模式下也是），远端
+   * 调用一律走 POSIX bash。所以切换模式只需重挂这一份定义，不存在两个 bash。
+   */
+  const mountOurBash = async (agent, record, variant) => {
     const Base = await ensureBase()
     const defineTool = await ensureDefineTool()
-    const bashPath = await ensureBashPath()
     const sessionId = idOf(agent)
     record.sessionId = sessionId
     record.agent = agent
     // 挂载前先清掉该会话可能遗留的旧注册（旧实例遗留的 bash 工具/限制），
     // 否则会出现重复注册或“切走了 bash 却还在”的漂移。
+    // 同一 Agent 作用域内 `bash` 只能有一份：一律先 dispose 再 register。
     releaseSessionRegistrations(sessionId)
+    // pwsh 模式下 `bash` 与 `pwsh` 并存，切回来时要确保限制已经撤销。
+    if (variant !== 'bash') ensurePwshVisible(agent, record)
     if (record.toolDefinition === undefined || record.toolMode !== 'bash') {
       // 关键：在独立的 shell 隔离域里实例化官方执行器。直接放在 agent.ctx 上会
       // 撞上宿主已注册的 pwsh shell（service "shell" has been registered）。
@@ -538,39 +534,42 @@ export function apply(ctx) {
         Base,
         defineTool,
         ctx: isolated,
-        bashPath,
+        // 惰性解析：设置页改路径、或本机后来才装上 Git Bash，都不必重挂工具。
+        resolveBashPath: ensureBashPath,
         timeoutMs: state.timeoutMs,
         onWarning: (message) => ctx.logger.warn(`dsh-bash-env: ${message}`),
       })
       record.toolMode = 'bash'
     }
     registerOwnTool(agent, record, record.toolDefinition, sessionId)
-    // Git Bash 模式下从工具目录里隐藏 pwsh。
+    // 只有 Git Bash 模式才隐藏 pwsh；pwsh 模式下两者并存。
     // restrict 是匿名限制、只能靠这条 disposer 撤销，所以同样登记到进程级注册表：
     // 换插件实例、Agent 重建之后仍能按 sessionId 找到并撤销，避免出现
     // “切回 PowerShell 却再也看不到 pwsh”的死限制。
-    try {
-      const dispose = agent.ctx.tools.restrict({ deny: ['pwsh'] })
-      record.restriction = dispose
-      // 记住“本会话挂过 pwsh 限制”：切回 PowerShell 时据此判断要不要抢救 pwsh，
-      // 避免把预设本来就没有 pwsh 的会话也一起清理（0.3.0 没有 knownNames 可查）。
-      record.everRestricted = true
-      trackRegistration(sessionId, dispose)
-    } catch (error) {
-      // 预设里没有 pwsh（例如最小化预设）时会报 unknown global tool，此时无需隐藏。
-      ctx.logger.debug?.(`dsh-bash-env: 无需隐藏 pwsh：${String(error)}`)
+    if (variant === 'bash') {
+      try {
+        const dispose = agent.ctx.tools.restrict({ deny: ['pwsh'] })
+        record.restriction = dispose
+        // 记住“本会话挂过 pwsh 限制”：切回 PowerShell 时据此判断要不要抢救 pwsh，
+        // 避免把预设本来就没有 pwsh 的会话也一起清理（0.3.0 没有 knownNames 可查）。
+        record.everRestricted = true
+        trackRegistration(sessionId, dispose)
+      } catch (error) {
+        // 预设里没有 pwsh（例如最小化预设）时会报 unknown global tool，此时无需隐藏。
+        ctx.logger.debug?.(`dsh-bash-env: 无需隐藏 pwsh：${String(error)}`)
+      }
     }
     try {
       record.section = agent.ctx.systemPrompt.section({
-        name: 'dsh-bash-env/gitbash',
+        name: variant === 'bash' ? 'dsh-bash-env/gitbash' : 'dsh-bash-env/pwsh',
         order: 1010,
-        text: () => BASH_RULE,
+        text: () => (variant === 'bash' ? BASH_RULE : PWSH_RULE),
       })
       trackRegistration(sessionId, record.section)
     } catch (error) {
-      ctx.logger.warn(`dsh-bash-env: 无法添加 Git Bash 提示：${String(error)}`)
+      ctx.logger.warn(`dsh-bash-env: 无法添加终端提示：${String(error)}`)
     }
-    record.mode = 'bash'
+    record.mode = variant
   }
 
   /**
@@ -651,6 +650,16 @@ export function apply(ctx) {
    * 把当前选择同步到单个 Agent。
    * 所有注册都挂在 agent.ctx 上，因此只影响该 Agent，并随它销毁。
    */
+  /**
+   * 把当前选择同步到单个 Agent。
+   * 所有注册都挂在 agent.ctx 上，因此只影响该 Agent，并随它销毁。
+   *
+   * 关键不变量：
+   * - 每个 Agent 作用域里 `bash` 只有一份（重挂一律「先撤销再注册」）；
+   * - `bash` 在所有终端模式下都存在；
+   * - `pwsh` 只在 Git Bash / WSL 模式下隐藏，pwsh 模式下必须可用；
+   * - 每次重挂都会触发 `tools/change`，所以「健康」时必须早退，不能反复自激。
+   */
   const applyAgent = async (agent) => {
     let record = records.get(agent)
     if (record === undefined) {
@@ -661,103 +670,57 @@ export function apply(ctx) {
     record.sessionId = idOf(agent)
     if (record.busy === true) return false
     const desired = modeOf(agent)
-    if (record.mode === desired) {
-      // 模式已一致也可能残留旧实例注册的 bash 工具：实测 drift 会表现为
-      // “明明切到 PowerShell，模型工具目录里仍有 bash”。
-      const sessionId = idOf(agent)
-      const staleBash = desired === 'pwsh' && visibleTool(agent, 'bash')
-      if (staleBash) {
-        const released = releaseSessionRegistrations(sessionId)
-        record.pwshSection = undefined
-        ctx.logger.warn(`dsh-bash-env: 清理了 ${released} 条残留注册，bash 已从工具目录移除（会话 ${sessionId}）。`)
-      }
-      if (desired === 'pwsh') {
-        ensurePwshVisible(agent, record)
-        ensurePwshRule(agent, record)
-      }
-      // bash 模式却看不到 bash：说明注册丢了（冲突、旧实例撤销、外部 restrict），
-      // 这里补一次挂载，避免会话变成“什么都不能执行”。
-      if (desired === 'bash' && !visibleTool(agent, 'bash')) {
-        record.busy = true
-        try {
-          await mountBash(agent, record)
-        } catch (error) {
-          ctx.logger.warn(`dsh-bash-env: 补挂 Git Bash 失败（会话 ${sessionId}）：${String(error)}`)
-        } finally {
-          record.busy = false
-        }
-      }
-      // 同上：wsl 模式却看不到 bash，也补一次挂载。
-      if (desired === 'wsl' && !visibleTool(agent, 'bash') && wslStatus().ready === true) {
-        record.busy = true
-        try {
-          await mountWsl(agent, record)
-        } catch (error) {
-          ctx.logger.warn(`dsh-bash-env: 补挂 WSL 失败，已降级 PowerShell（会话 ${sessionId}）：${String(error)}`)
-          record.mode = 'pwsh'
-          record.toolDefinition = undefined
-          record.toolMode = undefined
-          ensurePwshVisible(agent, record)
-          ensurePwshRule(agent, record)
-        } finally {
-          record.busy = false
-        }
-      }
-      // wsl 模式下对方热重载过（ready 代数变了）：重建工具定义，
-      // 否则会一直用旧执行器（例如它把脚本从 argv 改走 stdin 之后）。
-      if (desired === 'wsl' && record.mode === 'wsl' && record.wslGeneration !== wslGeneration && wslStatus().ready === true) {
-        record.busy = true
-        try {
-          unmountBash(record)
-          await mountWsl(agent, record)
-          ctx.logger.warn(`dsh-bash-env: dsh-wsl-shift 已重载，会话 ${sessionId} 的 WSL 执行器已重建。`)
-        } catch (error) {
-          ctx.logger.warn(`dsh-bash-env: 重建 WSL 执行器失败，已降级 PowerShell（会话 ${sessionId}）：${String(error)}`)
-          record.mode = 'pwsh'
-          record.toolDefinition = undefined
-          record.toolMode = undefined
-          ensurePwshVisible(agent, record)
-          ensurePwshRule(agent, record)
-        } finally {
-          record.busy = false
-        }
-      }
-      // WSL 运行时中途失效：降级为 PowerShell，保留会话选择以便恢复。
-      if (desired === 'wsl' && wslStatus().ready !== true && record.mode === 'wsl') {
-        unmountBash(record)
-        record.mode = 'pwsh'
-        ensurePwshVisible(agent, record)
-        ensurePwshRule(agent, record)
-        ctx.logger.warn(`dsh-bash-env: WSL 运行时不再就绪，会话 ${sessionId} 已降级为 PowerShell。`)
-      }
+    const sessionId = idOf(agent)
+
+    // WSL 就绪后清掉降级标记，允许重新尝试挂载。
+    if (desired === 'wsl' && wslStatus().ready === true) record.degradedWsl = false
+    // 已稳定停在「选了 wsl 但对方未就绪」的降级态：不要再重试，否则每次
+    // tools/change 都会重挂一次、再次触发 tools/change。
+    if (desired === 'wsl' && record.degradedWsl === true && record.mode === 'pwsh' && wslStatus().ready !== true) {
       return true
+    }
+
+    /** 该模式下的「健康」判据：bash 在、pwsh 的可见性符合该模式。 */
+    const healthy = () => {
+      if (!visibleTool(agent, 'bash')) return false
+      if (desired === 'bash') return !visibleTool(agent, 'pwsh')
+      // pwsh 模式：没有挂过 pwsh 限制时，pwsh 是否存在与本插件无关（最小化预设）。
+      if (desired === 'pwsh') return record.everRestricted !== true || visibleTool(agent, 'pwsh')
+      return true
+    }
+
+    if (record.mode === desired && healthy()) {
+      if (desired === 'wsl' && record.wslGeneration !== wslGeneration) {
+        // 对方热重载过（ready 代数变了）：重建工具定义，否则会一直用旧执行器。
+        ctx.logger.warn(`dsh-bash-env: dsh-wsl-shift 已重载，准备重建会话 ${sessionId} 的 WSL 执行器。`)
+      } else {
+        if (desired === 'pwsh') ensurePwshVisible(agent, record)
+        return true
+      }
     }
 
     record.busy = true
     try {
       unmountBash(record)
-      if (desired === 'bash') await mountBash(agent, record)
-      else if (desired === 'wsl') {
+      if (desired === 'wsl') {
         try {
           await mountWsl(agent, record)
+          return true
         } catch (error) {
-          // WSL 未就绪：降级为 PowerShell，保留会话里选择的 wsl，等它就绪后再切回来。
-          // 注意：这里绝不退回本插件自己的实现——那会绕过 dsh-wsl-shift 的文件加速 hook，
-          // 看起来能用，实际全是慢路径，而且是另一种行为。宁可先不可用、明确降级。
+          // WSL 未就绪：降级为 pwsh 模式，但**保留**会话里的 wsl 选择，等它就绪后自动切回。
+          // 注意：这里绝不退回本插件自己的实现执行 WSL 命令——那会绕过 dsh-wsl-shift 的
+          // 文件加速 hook，看起来能用，实际全是慢路径，而且是另一种行为。
           ctx.logger.warn(
-            `dsh-bash-env: WSL 模式不可用，已降级为 PowerShell（会话选择仍保留为 wsl，待其就绪自动切回）：${String(error)}`,
+            `dsh-bash-env: WSL 模式不可用，已降级为 PowerShell 模式（会话选择仍保留为 wsl，待其就绪自动切回）：${String(error)}`,
           )
-          record.mode = 'pwsh'
+          record.degradedWsl = true
           record.toolDefinition = undefined
           record.toolMode = undefined
-          ensurePwshVisible(agent, record)
-          ensurePwshRule(agent, record)
+          await mountOurBash(agent, record, 'pwsh')
           return false
         }
-      } else {
-        ensurePwshVisible(agent, record)
-        ensurePwshRule(agent, record)
       }
+      await mountOurBash(agent, record, desired)
       return true
     } catch (error) {
       ctx.logger.warn(`dsh-bash-env: 无法为 Agent 应用终端设置：${String(error)}`)
@@ -812,12 +775,13 @@ export function apply(ctx) {
     reconcileTimer.unref?.()
   }
 
-  /** 路径或超时改变后，现有 bash Agent 需要重建执行器实例。 */
+  /** 路径或超时改变后，现有 Agent 需要重建执行器实例。 */
   const rebuildBashAgents = async () => {
     bashPathPromise = undefined
     for (const agent of ctx.agents.list()) {
       const record = records.get(agent)
-      if (record === undefined || record.mode !== 'bash') continue
+      // bash 与 pwsh 两种模式都用本插件的 Git Bash 执行器；wsl 用的是对方的定义。
+      if (record === undefined || (record.mode !== 'bash' && record.mode !== 'pwsh')) continue
       unmountBash(record)
       record.mode = undefined
       record.toolDefinition = undefined
@@ -979,11 +943,9 @@ export function apply(ctx) {
 
   // restrict 负责“看不到”，guard 负责给模型一句能行动的说明。
   //
-  // 实测发现：会话长时间使用 Git Bash 后，即使在 PowerShell 模式下工具清单里已经没有
-  // `bash`，模型仍会凭上下文惯性发起 `bash` 调用。旧版本在这种情况下会把调用改名成
-  // `pwsh` 继续跑；0.3.0 起 `tools/execute` 拿到的 `exec.definition` 在 prepare 阶段
-  // 已经固定，改 `exec.name` 不会再重新解析工具，这条救火路径不再成立。
-  // 因此这里改为：明确拒绝 + 告诉模型改用哪个工具，避免它反复重试同一个名字。
+  // `bash` 在所有终端模式下都可用，所以这里只剩两类兜底：
+  // - 该模式下 `pwsh` 已被隐藏（Git Bash / WSL）却仍被调用 → 指路改用 bash；
+  // - `pwsh` 只在本机可用，会话选中远端主机却调用 pwsh → 指路改用 bash。
   ctx.effect(() =>
     ctx.tools.guard((exec) => {
       if (exec.name !== 'bash' && exec.name !== 'pwsh') return undefined
@@ -992,13 +954,11 @@ export function apply(ctx) {
       const agent = exec.agent ?? ctx.agents.currentInitiator()
       if (agent === undefined) return undefined
       const mode = modeOf(agent)
-      // WSL 模式下 `bash` 是 dsh-wsl-shift 注册的合法工具，绝不拒绝。
-      if (mode === 'wsl') return undefined
-      if (exec.name === 'bash' && mode !== 'bash') {
-        return '本会话终端是 PowerShell，没有 `bash` 工具。请改用 `pwsh` 工具执行命令，不要重试 `bash`。'
+      if (exec.name === 'pwsh' && exec.host !== undefined) {
+        return '`pwsh` 只在本机可用。本会话已选中远端执行主机，请改用 `bash` 工具（它会在那台机器上以 POSIX bash 执行）。'
       }
-      if (exec.name === 'pwsh' && mode === 'bash') {
-        return '本会话没有 `pwsh` 工具：当前终端是 Git Bash。请改用 `bash` 工具执行命令，不要重试 `pwsh`；若确实需要 PowerShell，请让用户在输入框旁的选择器里切换。'
+      if (exec.name === 'pwsh' && (mode === 'bash' || mode === 'wsl')) {
+        return '本会话的 `pwsh` 已被隐藏：当前终端是 Git Bash/WSL。请改用 `bash` 工具执行命令，不要重试 `pwsh`；若确实需要 PowerShell，请让用户在输入框旁的选择器里切回。'
       }
       return undefined
     }),
@@ -1086,7 +1046,7 @@ export function apply(ctx) {
           await applyAgent(agent)
           return {
             kind: 'success',
-            text: `已切换为 PowerShell（仅本会话）。\n${statusLine(agent)}`,
+            text: `已切换为 PowerShell（仅本会话）。本机命令用 \`pwsh\`；\`bash\` 仍可用（本机走 Git Bash，远端走 POSIX bash）。\n${statusLine(agent)}`,
           }
         }
 
@@ -1111,7 +1071,7 @@ export function apply(ctx) {
           await applyAll()
           return {
             kind: 'success',
-            text: `已恢复默认：所有 Agent 使用 PowerShell。\n${statusLine(agent)}`,
+            text: `已恢复默认：所有 Agent 使用 PowerShell 或其会话覆盖。\n${statusLine(agent)}`,
           }
         }
 

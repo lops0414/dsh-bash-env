@@ -398,9 +398,11 @@ Git Bash 与 PowerShell 两种模式都验证通过。
 
 | 模式 | 工具目录 | 命令实际执行在 |
 |---|---|---|
-| PowerShell | `pwsh` | Windows PowerShell |
-| Git Bash | `bash`（本插件注册） | Git Bash / MSYS2 |
+| PowerShell | `pwsh` + `bash` | `pwsh` 在本机 PowerShell；`bash` 在本机 Git Bash（远端主机时在那台机器上） |
+| Git Bash | `bash`（`pwsh` 隐藏） | Git Bash / MSYS2 |
 | WSL | `bash`（dsh-wsl-shift 提供的定义） | WSL 发行版内 |
+
+`bash` 现在**在所有终端模式下都注册**：这样「默认 PowerShell + 选中远端执行主机」也有可用的 shell。PowerShell 模式下两者并存——本机命令用 `pwsh`，`bash` 在本机退回 Git Bash、在远端主机上以 POSIX bash 执行；本机找不到 Git Bash 时，`bash` 会给出可操作的错误而不是静默改用 PowerShell。
 
 WSL 选项**仅在 `dsh-wsl-shift` 就绪时出现**，标签带发行版名（例如 `WSL Ubuntu-26.04`）；就绪状态由 `/plugins/dsh-bash-env/terminal-state` 的 `wsl` 字段驱动。菜单打开期间每 2 秒轮询一次，所以对方晚就绪时不必重开面板或刷新页面——打开菜单后最多两秒 WSL 选项就会出现；菜单关闭即停止轮询，不开菜单不产生任何后台请求。
 
@@ -408,10 +410,11 @@ WSL 选项**仅在 `dsh-wsl-shift` 就绪时出现**，标签带发行版名（�
 
 工具声明了 `host: 'bound'`，所以当会话选中远端执行主机时，`bash` 在**目标机器**上以 POSIX `bash` 执行，而不是退回本机、也不靠 ssh 转述。
 
-| 会话的主机 | `bash` 实际执行在 |
-|---|---|
-| `local` | Git Bash / MSYS2（本地分支，行为与之前完全一致） |
-| 远端（例如 `ssh-opi`） | 目标机器上的 `/usr/bin/env bash -c`（远端分支） |
+| 会话的主机 | 终端模式 | `bash` 实际执行在 |
+|---|---|---|
+| `local` | Git Bash | Git Bash / MSYS2（本地分支，行为与之前完全一致） |
+| `local` | PowerShell | Git Bash / MSYS2（本机找不到时给出可操作错误） |
+| 远端（例如 `ssh-opi`） | 任意 | 目标机器上的 `/usr/bin/env bash -c`（远端分支，与终端模式无关） |
 
 实现要点：
 
@@ -424,9 +427,12 @@ WSL 选项**仅在 `dsh-wsl-shift` 就绪时出现**，标签带发行版名（�
 
 已知限制：
 
+- **WSL 模式 + 远端主机 = `HOST_UNSUPPORTED`**：WSL 模式的 `bash` 由 `dsh-wsl-shift` 通过 `createTool` 提供，它的定义没有声明 `host: 'bound'`，所以选中远端主机时会被 DSH 拒绝。需要 `dsh-wsl-shift` 侧补上该声明；在此之前请先切回 `local` 主机，或把会话终端切换到 Git Bash / PowerShell 模式。
+- `pwsh` 只在本机可用（官方 `tool-pwsh` 没有声明执行主机支持）：会话选中远端主机时请用 `bash`，调用 `pwsh` 会被 guard 拦下并给出提示。
 - 远端截断不提供 spill 文件路径（本地会给出 `[output truncated; full output: <路径>]`），远端只提示 `[stdout truncated; earlier output was dropped on the execution host]`；
-- 远端不做 `chcp` / locale 注入（POSIX 不需要）；
-- WSL 模式的 `bash` 由 `dsh-wsl-shift` 提供，它的 `host` 声明由对方负责，不在本插件范围内。
+- 远端后台任务的输出在命令结束后一次性写入，`job_output` 在运行期间读不到中间输出（本地是拉取源，可以边跑边读）；
+- 远端前台超时只中止本次 run（`awaitStop: false`），不会等待目标机器确认命令已停止，提示里会写明「命令可能仍在运行」；
+- 远端不做 `chcp` / locale 注入（POSIX 不需要）。
 
 ### 握手
 
@@ -436,7 +442,7 @@ WSL 选项**仅在 `dsh-wsl-shift` 就绪时出现**，标签带发行版名（�
 globalThis.__DSH_BASH_ENV__ = {
   api: 1,
   active: true,        // 停用/卸载时置 false，对象保留
-  version: '2.2.0',
+  version: '2.3.0',
   ownsTerminal: true,
   modes: ['pwsh', 'bash', 'wsl'],
 }

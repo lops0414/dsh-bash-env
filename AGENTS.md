@@ -17,9 +17,12 @@
 
 ## 执行主机（execution host）
 
-- `bash` 工具声明了 `host: 'bound'`：会话选中远端执行主机时，命令在**目标机器**上以 POSIX `bash -c` 执行；主机是 `local` 时仍走 Git Bash（行为不变）。
+- `bash` 在**所有终端模式**下都注册（PowerShell 模式也有），并声明 `host: 'bound'`：会话选中远端执行主机时，命令在**目标机器**上以 POSIX `bash -c` 执行；主机是 `local` 时走 Git Bash（行为不变）。
+- PowerShell 模式里 `bash` 与 `pwsh` 并存：本机命令用 `pwsh`，`bash` 在本机退回 Git Bash；本机找不到 Git Bash 时 `bash` 会报明确错误，不会静默改用 PowerShell。
 - 上面「终端」一节里的 `chcp` / `LANG` / `LC_ALL` / `PYTHONUTF8` / `--noprofile --norc` 补丁**只作用于本地分支**，不会带到远端；远端使用守护进程自己的环境。
 - 「必须完全访问才能启动 Git Bash」只对本地 Windows 执行器成立，远端分支不做该校验；远端沙箱按 `sandboxPolicy` 下发（模式原样，`workspaceRoot` 换成目标机器上的目录）。
+- `pwsh` 只在本机可用；会话选中远端主机时请用 `bash`。
 - 远端 `workdir` 用远端路径语义：相对路径按 `exec.host.cwd` 解析；目录不存在时工具返回 `workdir "…" is not a directory on host "…"`。本地路径写法（`C:\dir`、`/c/dir`、`cygpath`）**不适用于**远端。
-- 后台任务绑定启动时选中的主机，切换主机不影响已经在跑的 job。
+- 后台任务绑定启动时选中的主机，切换主机不影响已经在跑的 job；远端后台输出在命令结束后一次性写入，运行期间读不到中间输出。
 - 远端不提供 spill 文件路径，截断只提示 `earlier output was dropped on the execution host`。
+- **WSL 模式 + 远端主机**：WSL 的 `bash` 由 `dsh-wsl-shift` 提供且未声明 `host: 'bound'`，选中远端主机会 `HOST_UNSUPPORTED`；在此之前请切回 `local`，或换用 Git Bash / PowerShell 模式。
