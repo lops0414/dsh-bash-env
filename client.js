@@ -93,8 +93,25 @@ window.__ModuleLoader__.load({
       'settings.globalWarning': 'Global replacement is on: every agent uses Git Bash.',
     }
 
+    /**
+     * 找到宿主输入栏底部那一行（flex-wrap 容器）。
+     *
+     * 我们的触发器插在 `conversation.input.left` 里，祖先链上先是 display:contents 的
+     * slot 包装（宽度 0），再是 `tools` 行（nowrap），最后才是允许换行的 `row`。
+     * 只认「允许换行且确实有宽度」的那一层，避免误判。
+     */
+    function hostRowOf(node) {
+      let el = node?.parentElement ?? null
+      while (el !== null && el !== document.body) {
+        const style = window.getComputedStyle(el)
+        if (style.flexWrap === 'wrap' && el.getBoundingClientRect().width > 200) return el
+        el = el.parentElement
+      }
+      return null
+    }
+
     const CSS = [
-      '.dbe{position:relative;display:inline-flex;align-items:center;min-width:0}',
+      '.dbe{position:relative;display:inline-flex;align-items:center;min-width:0;max-width:100%}',
       '.dbe-trigger{display:inline-flex;align-items:center;gap:4px;height:28px;max-width:220px;min-width:0;padding:0 4px 0 8px;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:13px;font-weight:400;line-height:20px;cursor:pointer}',
       '@media (hover:hover){.dbe-trigger:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}}',
       '.dbe-trigger:focus-visible{box-shadow:0 0 0 2px var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline:none}',
@@ -299,7 +316,12 @@ window.__ModuleLoader__.load({
       // - 宽屏（PC）：不设上限，长文本完整显示，只有被父容器真实挤压时才跑马灯。
       const [powerShellWidth, setPowerShellWidth] = React.useState(0)
       const [narrow, setNarrow] = React.useState(false)
-      const capPx = narrow ? powerShellWidth : 0
+      // 自适应上限：宿主输入栏底部那一行是 flex-wrap 容器，移动端文字放大后我们的
+      // 触发器可能成为压垮它的最后一根稻草，把整行挤成两行。检测到换行就单向收窄
+      // 自己的文本上限（跑马灯兜底），直到那一行重新装得下。
+      const [fitCap, setFitCap] = React.useState(null)
+      const baseCap = narrow ? powerShellWidth : 0
+      const capPx = fitCap !== null && (baseCap === 0 || fitCap < baseCap) ? fitCap : baseCap
       const [marquee, setMarquee] = React.useState({ on: false, duration: 6 })
 
       React.useEffect(() => {
@@ -366,18 +388,55 @@ window.__ModuleLoader__.load({
       const current = OPTIONS.find((option) => option.key === value) ?? OPTIONS[0]
       const label = optionLabel(t, current, wsl)
 
-      // 文本是否超出上限：超出才启用跑马灯，够宽就保持普通样式。
+      // 换了标签或断点，就重新给一次完整宽度，让下面的 fit 重新判断。
+      React.useEffect(() => {
+        setFitCap(null)
+      }, [label, narrow])
+
+      // 宿主那一行换行时，把自己的文本上限收窄一档；收窄后本 effect 重跑再测，
+      // 直到那一行重新装得下，或用尽 24px 下限（此时换行来自宿主自己的控件）。
+      React.useEffect(() => {
+        const host = hostRowOf(wrapRef.current)
+        if (host === null) return undefined
+        let frame
+        const fit = () => {
+          if (frame !== undefined) cancelAnimationFrame(frame)
+          frame = requestAnimationFrame(() => {
+            frame = undefined
+            const current = wrapRef.current
+            if (current === null) return
+            const tops = new Set([...host.children].map((el) => Math.round(el.getBoundingClientRect().top)))
+            if (tops.size <= 1) return
+            setFitCap((previous) => {
+              const width = previous ?? Math.round(current.clientWidth)
+              const next = width - 8
+              return next >= 24 ? next : 24
+            })
+          })
+        }
+        fit()
+        if (typeof ResizeObserver !== 'function') return undefined
+        const observer = new ResizeObserver(fit)
+        observer.observe(host)
+        return () => {
+          observer.disconnect()
+          if (frame !== undefined) cancelAnimationFrame(frame)
+        }
+      }, [label, narrow, fitCap])
+
+      // 文本是否超出可用宽度：超出才启用跑马灯，够宽就保持普通样式。
       React.useLayoutEffect(() => {
         const wrap = wrapRef.current
         const probe = probeRef.current
         if (wrap === null || probe === null) return undefined
         const measure = () => {
           const natural = probe.scrollWidth
-          // 只按视口裁定，跟容器实测宽度无关，避免「收窄→重测→更难判断」的反馈循环：
-          // - 窄屏（移动端）：以「PowerShell」的实测宽度为基准，PowerShell / Git Bash 天生不滚动，
-          //   比它长的（WSL Ubuntu-26.04）才滚动；
-          // - 宽屏（PC）：永不滚动，完整显示，极端情况下退回省略号。
-          const overflows = narrow && powerShellWidth > 0 && natural > powerShellWidth + 2
+          // 按「实际可用宽度」判定，不再固定拿「PowerShell」当基准：
+          // 移动端（尤其 Firefox）输入栏更窄时，PowerShell 自己也会被挤到换行，
+          // 这时它同样需要跑马灯。wrap 被 flex 挤压后的 clientWidth 就是真正可用的宽度；
+          // 宽屏下 wrap 会自然撑到文本宽度，因此不会误触发。
+          const available = wrap.clientWidth
+          const overflows = available > 0 && natural > available + 2
           // 速度恒定：约 36px/秒，最短 4 秒，避免短文本闪得太快。
           const duration = Math.max(4, Math.round((natural / 36) * 10) / 10)
           setMarquee((previous) =>
@@ -540,9 +599,9 @@ window.__ModuleLoader__.load({
             {
               className: 'dbe-label-wrap',
               ref: wrapRef,
-              // 只有真的在滚动时才收窄宽度；否则保持内容宽度，
-              // 免得 PowerShell / Git Bash 右边多出一段空白把按钮撑宽。
-              style: marquee.on && capPx > 0 ? { '--dbe-label-cap': `${capPx}px` } : undefined,
+              // 上限要始终生效：它既决定跑马灯的可用宽度，也是「宿主那行装不下时
+              // 主动收窄自己」的唯一手段。宽屏 capPx 为 0，等于不限制。
+              style: capPx > 0 ? { '--dbe-label-cap': `${capPx}px` } : undefined,
             },
             h(
               'span',
