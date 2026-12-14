@@ -134,7 +134,7 @@ window.__ModuleLoader__.load({
       '.dbe-label-probe{position:absolute;left:0;top:0;visibility:hidden;pointer-events:none;white-space:nowrap}',
       '.dbe-chevron{display:inline-flex;color:var(--dsw-alias-label-caption);flex:none;transition:transform .12s}',
       '.dbe-chevron[data-open="true"]{transform:rotate(180deg)}',
-      '.dbe-menu{position:fixed;z-index:10000;min-width:214px;padding:4px;border:.5px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-module-platform);box-shadow:0 10px 30px rgba(0,0,0,.14),0 2px 8px rgba(0,0,0,.08)}',
+      '.dbe-menu{position:fixed;z-index:10000;width:max-content;min-width:0;max-width:calc(100vw - 16px);padding:4px;border:.5px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-module-platform);box-shadow:0 10px 30px rgba(0,0,0,.14),0 2px 8px rgba(0,0,0,.08)}',
       '.dbe-item{width:100%;display:flex;align-items:center;gap:8px;height:34px;padding:0 8px;border:none;border-radius:7px;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;line-height:20px;text-align:left;cursor:pointer}',
       '@media (hover:hover){.dbe-item:hover{background:var(--dsw-alias-interactive-bg-hover)}}',
       '.dbe-item:focus-visible{outline:var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:-2px}',
@@ -460,7 +460,9 @@ window.__ModuleLoader__.load({
           const trigger = triggerRef.current
           if (trigger === null) return
           const rect = trigger.getBoundingClientRect()
-          const width = 214
+          // 菜单宽度由内容决定（见 .dbe-menu 的 width:max-content），
+          // 这里必须用实测宽度做边界钳制，不能再用一个写死的估计值。
+          const width = menuRef.current?.offsetWidth ?? rect.width
           let left = rect.left
           let bottomEdge = window.innerHeight
           // 没有 react-dom portal 时，fixed 会被带 transform 的祖先当成
@@ -490,7 +492,7 @@ window.__ModuleLoader__.load({
           window.removeEventListener('resize', place)
           window.removeEventListener('scroll', place, true)
         }
-      }, [open])
+      }, [open, wsl.ready])
 
       // 点击外部关闭；Escape 关闭菜单/确认框。
       React.useEffect(() => {
