@@ -221,7 +221,7 @@ D:\contribute\dsh-bash-env
 
 - Windows 10/11；
 - 已安装 [Git for Windows](https://gitforwindows.org/)；
-- DSH `>= 0.2.2-rc.5`（0.3.0-rc.2 上已验证；可见性判断统一走 `ctx.tools.get`，两代通用）。
+- DSH `>= 0.2.2-rc.5`（0.3.0-rc.2 上已验证；可见性判断统一走 `ctx.tools.get`，两代通用）。执行主机支持需要 `ctx.execHosts`（`@deepseek-ai/dsh-exec-host` 与 `tool-exec-host` 行）。
 
 ### bash.exe 探测顺序（没有硬编码任何机器路径）
 
@@ -404,6 +404,30 @@ Git Bash 与 PowerShell 两种模式都验证通过。
 
 WSL 选项**仅在 `dsh-wsl-shift` 就绪时出现**，标签带发行版名（例如 `WSL Ubuntu-26.04`）；就绪状态由 `/plugins/dsh-bash-env/terminal-state` 的 `wsl` 字段驱动。菜单打开期间每 2 秒轮询一次，所以对方晚就绪时不必重开面板或刷新页面——打开菜单后最多两秒 WSL 选项就会出现；菜单关闭即停止轮询，不开菜单不产生任何后台请求。
 
+### 执行主机（execution host）
+
+工具声明了 `host: 'bound'`，所以当会话选中远端执行主机时，`bash` 在**目标机器**上以 POSIX `bash` 执行，而不是退回本机、也不靠 ssh 转述。
+
+| 会话的主机 | `bash` 实际执行在 |
+|---|---|
+| `local` | Git Bash / MSYS2（本地分支，行为与之前完全一致） |
+| 远端（例如 `ssh-opi`） | 目标机器上的 `/usr/bin/env bash -c`（远端分支） |
+
+实现要点：
+
+- 远端分支通过 `ctx.execHosts` 注册一段**自包含**函数（源码会被序列化后送到目标机器，只能引用参数与远端上下文），由目标机器执行，按字节预算保留各流尾部，并跳过 UTF-8 续字节以免截断中文；
+- Git Bash 专属补丁**不进入远端分支**：`--noprofile --norc`、`chcp.com 65001`、`LANG/LC_ALL/PYTHONUTF8/WSL_UTF8` 都只作用于本地；远端使用守护进程自己的环境；
+- 「必须 danger-full-access 才能启动 Git Bash」是 Windows 本地执行器的限制（Cygwin 命名管道），远端不检查；
+- 沙箱策略随调用下发：模式原样传，`workspaceRoot` 换成**目标机器上的**目录；`danger-full-access` 且未指定目录时不传策略（不传即等价于该模式）；
+- `workdir` 用远端路径语义：相对路径按 `exec.host.cwd`（会话在目标机器上的目录）解析；目录不存在时返回 `workdir "…" is not a directory on host "…"`；
+- 后台任务绑定**启动时**选中的主机，之后切换主机不影响已在运行的 job；远端 job 被 kill 时，等目标机器确认进程结束后才落到 `killed`。
+
+已知限制：
+
+- 远端截断不提供 spill 文件路径（本地会给出 `[output truncated; full output: <路径>]`），远端只提示 `[stdout truncated; earlier output was dropped on the execution host]`；
+- 远端不做 `chcp` / locale 注入（POSIX 不需要）；
+- WSL 模式的 `bash` 由 `dsh-wsl-shift` 提供，它的 `host` 声明由对方负责，不在本插件范围内。
+
 ### 握手
 
 本插件启用时发布：
@@ -412,7 +436,7 @@ WSL 选项**仅在 `dsh-wsl-shift` 就绪时出现**，标签带发行版名（�
 globalThis.__DSH_BASH_ENV__ = {
   api: 1,
   active: true,        // 停用/卸载时置 false，对象保留
-  version: '2.1.0',
+  version: '2.2.0',
   ownsTerminal: true,
   modes: ['pwsh', 'bash', 'wsl'],
 }

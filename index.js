@@ -30,7 +30,8 @@ const BASH_RULE = [
   '- 使用 POSIX shell 语法。`C:\\dir` 与 `/c/dir` 都可用；需要转换时使用 `cygpath -w` / `cygpath -u`。',
   '- Git Bash 调用原生 Windows 程序时，以 `/` 开头的参数可能被 MSYS 改写；必要时给命令加 `MSYS_NO_PATHCONV=1` 前缀，或用双斜杠表示参数。',
   '- 在 read-only / workspace-write 权限下，Cygwin 需要创建命名管道，而 Windows 低完整性令牌会拒绝，Git Bash 会在启动前失败。遇到该错误时，请让用户把本会话权限切换为「完全访问」(danger-full-access)。',
-  '- 本工具的 bash 调用是前台执行；需要后台任务时使用其它可用工具。',
+  '- `bash` 按会话所选主机执行：主机是 local 时走 Git Bash；选中远端执行主机时在目标机器上以 POSIX `bash` 执行，路径、目录和命令都按那台机器的 Linux 语义（`C:\\dir` 那套不适用）。',
+  '- 需要后台任务时传 `run_in_background: true`，用 `job_output` 收回输出、`job_kill` 终止；后台任务绑定启动时选中的主机。',
 ].join('\n')
 
 /**
