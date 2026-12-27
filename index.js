@@ -884,6 +884,17 @@ export function apply(ctx) {
         effective = { ...effective, env: { ...effective.env, WSL_UTF8: '1' } }
       }
       if (shared.pwshUtf8 === true && isPwsh) {
+        // 原生子进程（最典型的是 python）在管道/重定向下默认按系统 ANSI 代码页
+        // （简体中文 Windows 是 GBK/936）输出，而 PowerShell 5.1 已由 DSH 官方
+        // preamble 设成按 UTF-8 解码原生输出，于是「GBK 字节被当成 UTF-8」→ 中文
+        // 变成 `���` 或 `æ£€æŸ¥` 一类乱码。给子进程强制 UTF-8：
+        // - PYTHONUTF8=1：Python UTF-8 模式（stdio、文件默认编码、os 环境都走 UTF-8）；
+        // - PYTHONIOENCODING=utf-8：显式固定 stdin/stdout/stderr 编码；
+        // - 两者对非 Python 程序无副作用，会原样传给它们再传给各自的子进程。
+        effective = {
+          ...effective,
+          env: { ...effective.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
+        }
         const index = spec.argv.indexOf('-Command') + 1
         const payload = spec.argv[index]
         if (

@@ -50,7 +50,7 @@ DeepSeek Harness 的 Windows 终端插件：在输入框「完全权限」右侧
 |---|---|
 | **新会话默认终端** | `PowerShell` / `Git Bash`。没有单独切换过的会话使用它。 |
 | **对所有 Agent 生效（全局替换）** | 开启后所有现存和新建 Agent 都使用 Git Bash；依赖 PowerShell 的 Agent/子代理会异常。设置页会直接显示警告。 |
-| **修复 PowerShell 5.1 文件读取编码** | 默认开启；在原生 `pwsh` 命令前设置 `Get-Content` / `Select-String` / `Import-Csv` 默认 UTF-8，避免 5.1 把 UTF-8 中文文件读成乱码。 |
+| **修复 PowerShell 5.1 中文编码** | 默认开启；在原生 `pwsh` 命令前设置 `Get-Content` / `Select-String` / `Import-Csv` 默认 UTF-8，避免 5.1 把 UTF-8 中文文件读成乱码；同时给 `pwsh` 的子进程注入 `PYTHONUTF8=1`、`PYTHONIOENCODING=utf-8`，避免 Python 在管道里按 GBK 输出被当成 UTF-8 解码；语法错误的 GBK stderr 也兜底解码。 |
 | **Git Bash 路径** | 留空自动探测；自定义时填 `bash.exe` 绝对路径，可点「重新检测」验证。 |
 | **命令超时（毫秒）** | 1000–600000，默认 120000；只作用于前台调用，后台任务不受此超时限制。 |
 
@@ -295,6 +295,33 @@ $PSDefaultParameterValues['Import-Csv:Encoding']='utf8';
 
 然后才是原命令。实测同一个 `Get-Content -TotalCount 4 README.md` 已经输出正确中文，不需要模型自己记得加 `-Encoding UTF8`。
 
+#### 原生子进程（Python 等）的中文输出
+
+DSH 官方的 `ENCODING_PREAMBLE` 只设了 PowerShell 自己的 `[Console]::OutputEncoding` / `$OutputEncoding`，**不会改变子进程**用什么编码写 stdout。在简体中文 Windows 上，`python` 的 stdout 接管道时默认用 GBK（`sys.stdout.encoding == 'gbk'`），而 PowerShell 已经按 UTF-8 去解码它，于是：
+
+```text
+python -c "print('中文测试：检查通过')" 2>&1 | Select-Object -Last 1
+→ ���Ĳ��ԣ����ͨ��          （GBK 字节被当成 UTF-8，出现 � 或 æ£€æŸ¥）
+```
+
+修复：在本插件的 `subprocess.spawn` 包装里，对每条 `pwsh` 命令（开关开启时）给子进程环境注入
+
+```text
+PYTHONUTF8=1
+PYTHONIOENCODING=utf-8
+```
+
+这两项对非 Python 程序无副作用，会经环境变量继承给它们启动的 Python 子进程。修复后同一命令输出正确中文：
+
+```text
+python -c "import sys; print('中文测试：检查通过', sys.stdout.encoding)" 2>&1 | Select-Object -Last 1
+→ 中文测试：检查通过 utf-8
+```
+
+`bash` 工具一侧早已在 `spawnSpec.env` 里注入 `PYTHONUTF8=1` / `PYTHONIOENCODING=utf-8` / `LANG` / `LC_ALL`，因此在 Git Bash 里跑 Python 同样是 UTF-8。
+
+> 已知边界：个别 Windows 自带控制台工具（如 `ipconfig` 的适配器名称）无视控制台代码页、始终按系统 ANSI 代码页写字节，PowerShell 按 UTF-8 解码它们仍可能出现 ``；`cmd /c dir`、`node`、`git`、`wsl.exe` 与上面这些常见开发工具不受影响。
+
 #### 为什么注入在进程参数层，而不是工具参数
 
 早期实现在 `tools/pre-execute` 里原地改 `exec.arguments.command`，结果把 preamble 写进了：
@@ -360,6 +387,7 @@ if ( if ȱ
 | 输入框选 **Git Bash** → 本插件 `bash` 工具 | UTF-8 | 本插件的 `chcp 65001` + locale |
 | 输入框选 **PowerShell** → 原生 `pwsh` 的 `Write-Output` | UTF-8 | DSH 自带的 `ENCODING_PREAMBLE` |
 | 输入框选 **PowerShell** → 原生 `pwsh` 的 `Get-Content` 读 UTF-8 文件 | UTF-8 | 本插件的 `subprocess.spawn` argv 注入 + 设置开关 |
+| 输入框选 **PowerShell** → 原生 `pwsh` 里跑 `python` 等子进程 | UTF-8 | 本插件给 `pwsh` 子进程注入 `PYTHONUTF8=1` / `PYTHONIOENCODING=utf-8` |
 | 输入框选 **PowerShell** → 语法错误（ParserError）的 stderr | UTF-8 | 本插件的 stderr 读取层 GBK 回退 |
 | 在 `bash` 工具里再调用 `powershell.exe` / `cmd.exe` / `python` | UTF-8 | 本插件的 `chcp 65001` + locale |
 | 任何一侧调用 `wsl.exe` | UTF-8 | 本插件注入 `WSL_UTF8=1` |
@@ -442,7 +470,7 @@ WSL 选项**仅在 `dsh-wsl-shift` 就绪时出现**，标签带发行版名（�
 globalThis.__DSH_BASH_ENV__ = {
   api: 1,
   active: true,        // 停用/卸载时置 false，对象保留
-  version: '2.3.0',
+  version: '2.3.1',
   ownsTerminal: true,
   modes: ['pwsh', 'bash', 'wsl'],
 }
