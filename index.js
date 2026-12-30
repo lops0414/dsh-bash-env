@@ -184,6 +184,60 @@ function sessionRegistrationCount(sessionId) {
 }
 
 /**
+ * 查询工具是否仍注册在该 Agent 的 scope 里（并尊重 restrict）。
+ *
+ * 不能只依赖 `tools.get(name, agent)`：0.3.0 的 `get()` 查该 scope 选中的 root registry，
+ * PTC/program root 只暴露 `run_code`，已注册的 `bash`/`pwsh` 会返回 undefined；用它做
+ * 健康检查会让插件误判并无限重挂（每轮注册又触发 tools/change，最终堆满宿主内存）。
+ * `registered(name, agent)` 直接查 scope 的注册/限制、不经过 root，是正确判据；
+ * 旧版没有它时退回 `get`。
+ */
+const TOOL_COMPOSITION_ERROR = 'INVALID_TOOL_COMPOSITION'
+
+/** DSH 的 ToolCompositionError：同名定义不止一份，或注册表包含成环。 */
+function isToolCompositionError(error) {
+  return (
+    error !== null &&
+    typeof error === 'object' &&
+    (error.code === TOOL_COMPOSITION_ERROR || error.name === 'ToolCompositionError')
+  )
+}
+
+export function isToolRegistered(tools, name, agent) {
+  if (tools === undefined || tools === null) return false
+  try {
+    if (typeof tools.registered === 'function') return tools.registered(name, agent) !== undefined
+    return typeof tools.get === 'function' && tools.get(name, agent) !== undefined
+  } catch (error) {
+    // ToolCompositionError 表示同名定义不止一份或包含成环：注册不但存在，而且已经
+    // 冲突。必须按「存在」返回——若按「缺失」处理，健康检查会不断重挂，又会撞回
+    // 同一个冲突，形成新的 tools/change 自激循环。冲突本身交给 registerOwnTool
+    // 的诊断与状态端点呈现。
+    // 其余异常（服务不可用、方法抛错等）无法证明工具存在，按不可见处理。
+    if (isToolCompositionError(error)) return true
+    return false
+  }
+}
+
+/**
+ * 某个终端模式下，本插件的注册是否已经「健康」到可以不再重挂。
+ *
+ * 纯函数，便于回归测试；调用方只负责把实时可见性传进来。
+ * - `bash` 必须存在（所有终端模式都由本插件或 dsh-wsl-shift 提供）；
+ * - Git Bash 模式：`pwsh` 必须被隐藏；
+ * - pwsh 模式：挂载时 `pwsh` 就不存在（`pwshAvailable !== true`，例如最小化预设）
+ *   不算不健康，否则会因预设本来没有 `pwsh` 而反复重挂；挂载时它还在、现在却消失
+ *   才是漂移，重挂一次后 `pwshAvailable` 会被重新记录，不会成环；
+ * - WSL 模式：其余由对方的 ready/代数检查处理。
+ */
+export function isTerminalModeHealthy({ desired, bashVisible, pwshVisible, pwshAvailable }) {
+  if (bashVisible !== true) return false
+  if (desired === 'bash') return pwshVisible !== true
+  if (desired === 'pwsh') return pwshAvailable !== true || pwshVisible === true
+  return true
+}
+
+/**
  * dsh-wsl-shift 的联动握手（由对方发布到 globalThis）。
  *
  * 约定：对方 ready 时暴露 createTool/status/onReady；我方在选中 wsl 时调用
@@ -447,6 +501,7 @@ export function apply(ctx) {
     record.section = undefined
     record.toolDispose = undefined
     record.pwshSection = undefined
+    record.pwshAvailable = undefined
     // 关键：缓存下来的工具定义属于上一种模式，必须作废。
     // 曾经因为没清这里，切过 WSL 再切回 Git Bash 时复用了 WSL 的执行器，
     // 表现为「选了 Git Bash，uname -s 却是 Linux」。
@@ -455,14 +510,8 @@ export function apply(ctx) {
     record.mode = 'pwsh'
   }
 
-  /**
-   * 某个工具在该 Agent 眼里是否可见。
-   *
-   * 0.3.0 移除了 `ctx.tools.view(agent)`（只剩私有 `visible()`/`names()`），公开 API 是
-   * `ctx.tools.get(name, scope)`；0.2.2-rc.5 同样有 `get`，所以统一走它，一份代码兼容两代。
-   * 用可选链是必要的：拿不到工具服务时只影响诊断与补挂，不影响已有注册。
-   */
-  const visibleTool = (agent, name) => ctx.get('tools')?.get?.(name, agent) !== undefined
+  /** 某个工具在该 Agent 的注册/限制里是否仍然存在（见 isToolRegistered 的说明）。 */
+  const visibleTool = (agent, name) => isToolRegistered(ctx.get('tools'), name, agent)
 
   /**
    * 注册本插件自己的工具，并对“同名工具已被别的插件注册”给出明确诊断。
@@ -519,7 +568,13 @@ export function apply(ctx) {
     // 同一 Agent 作用域内 `bash` 只能有一份：一律先 dispose 再 register。
     releaseSessionRegistrations(sessionId)
     // pwsh 模式下 `bash` 与 `pwsh` 并存，切回来时要确保限制已经撤销。
-    if (variant !== 'bash') ensurePwshVisible(agent, record)
+    if (variant !== 'bash') {
+      ensurePwshVisible(agent, record)
+      // 记录挂载完成时 pwsh 是否真的在目录里。预设本来就没有 pwsh（例如最小化预设）
+      // 时，健康检查不能因为它「仍不可见」而反复重挂：0.3.0 的 restrict({ deny })
+      // 对不存在的名字也会成功，不能靠它判断 pwsh 是否存在。
+      record.pwshAvailable = visibleTool(agent, 'pwsh')
+    }
     if (record.toolDefinition === undefined || record.toolMode !== 'bash') {
       // 关键：在独立的 shell 隔离域里实例化官方执行器。直接放在 agent.ctx 上会
       // 撞上宿主已注册的 pwsh shell（service "shell" has been registered）。
@@ -547,12 +602,15 @@ export function apply(ctx) {
     // 换插件实例、Agent 重建之后仍能按 sessionId 找到并撤销，避免出现
     // “切回 PowerShell 却再也看不到 pwsh”的死限制。
     if (variant === 'bash') {
+      // 只有限制前确实能看到 pwsh，才说明是「我们把它藏起来了」；预设本来就没有
+      // pwsh 时不要记 everRestricted，免得切回 pwsh 时误报「被无法撤销的限制隐藏」。
+      const pwshWasVisible = visibleTool(agent, 'pwsh')
       try {
         const dispose = agent.ctx.tools.restrict({ deny: ['pwsh'] })
         record.restriction = dispose
         // 记住“本会话挂过 pwsh 限制”：切回 PowerShell 时据此判断要不要抢救 pwsh，
         // 避免把预设本来就没有 pwsh 的会话也一起清理（0.3.0 没有 knownNames 可查）。
-        record.everRestricted = true
+        record.everRestricted = record.everRestricted === true || pwshWasVisible
         trackRegistration(sessionId, dispose)
       } catch (error) {
         // 预设里没有 pwsh（例如最小化预设）时会报 unknown global tool，此时无需隐藏。
@@ -602,10 +660,11 @@ export function apply(ctx) {
     // 就直接用它的，本插件不再重复注册，也不报错。
     registerOwnTool(agent, record, definition, sessionId)
 
+    const pwshWasVisible = visibleTool(agent, 'pwsh')
     try {
       const dispose = agent.ctx.tools.restrict({ deny: ['pwsh'] })
       record.restriction = dispose
-      record.everRestricted = true
+      record.everRestricted = record.everRestricted === true || pwshWasVisible
       trackRegistration(sessionId, dispose)
     } catch (error) {
       ctx.logger.debug?.(`dsh-bash-env: WSL 模式无需隐藏 pwsh：${String(error)}`)
@@ -626,18 +685,20 @@ export function apply(ctx) {
   /**
    * 切回 PowerShell 时，确保 pwsh 真的回到工具目录。
    *
-   * `ctx.tools.get('pwsh', agent)` 已按该 Agent 的 scope 解析过 shadow 与 restrict，
-   * 看不到就说明有遗留限制。只有本插件确实挂过限制的会话才撤销（`everRestricted`）：
-   * 否则会把预设本来就没有 pwsh（例如最小化预设）的会话也一并清理。
+   * visibleTool 用 registered 按该 Agent 的 scope 解析 shadow 与 restrict（PTC 会话下
+   * 也不能用会被 root 遮蔽的 get）。看不到就说明有遗留限制。只有本插件确实挂过限制
+   * 的会话才撤销（`everRestricted`）：否则会把预设本来就没有 pwsh（例如最小化预设）
+   * 的会话也一并清理。
    */
   const ensurePwshVisible = (agent, record) => {
     const tools = ctx.get('tools')
-    if (tools === undefined || typeof tools.get !== 'function') return
-    if (tools.get('pwsh', agent) !== undefined) return
+    if (tools === undefined) return
+    if (typeof tools.registered !== 'function' && typeof tools.get !== 'function') return
+    if (visibleTool(agent, 'pwsh')) return
     if (record?.everRestricted !== true) return
     const sessionId = idOf(agent)
     const released = releaseSessionRegistrations(sessionId)
-    if (tools.get('pwsh', agent) !== undefined) {
+    if (visibleTool(agent, 'pwsh')) {
       ctx.logger.warn(`dsh-bash-env: 撤销了 ${released} 条遗留注册，pwsh 已恢复（会话 ${sessionId}）。`)
     } else {
       ctx.logger.warn(
@@ -646,10 +707,6 @@ export function apply(ctx) {
     }
   }
 
-  /**
-   * 把当前选择同步到单个 Agent。
-   * 所有注册都挂在 agent.ctx 上，因此只影响该 Agent，并随它销毁。
-   */
   /**
    * 把当前选择同步到单个 Agent。
    * 所有注册都挂在 agent.ctx 上，因此只影响该 Agent，并随它销毁。
@@ -681,13 +738,13 @@ export function apply(ctx) {
     }
 
     /** 该模式下的「健康」判据：bash 在、pwsh 的可见性符合该模式。 */
-    const healthy = () => {
-      if (!visibleTool(agent, 'bash')) return false
-      if (desired === 'bash') return !visibleTool(agent, 'pwsh')
-      // pwsh 模式：没有挂过 pwsh 限制时，pwsh 是否存在与本插件无关（最小化预设）。
-      if (desired === 'pwsh') return record.everRestricted !== true || visibleTool(agent, 'pwsh')
-      return true
-    }
+    const healthy = () =>
+      isTerminalModeHealthy({
+        desired,
+        bashVisible: visibleTool(agent, 'bash'),
+        pwshVisible: visibleTool(agent, 'pwsh'),
+        pwshAvailable: record.pwshAvailable,
+      })
 
     if (record.mode === desired && healthy()) {
       if (desired === 'wsl' && record.wslGeneration !== wslGeneration) {

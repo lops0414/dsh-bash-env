@@ -26,3 +26,10 @@
 - 后台任务绑定启动时选中的主机，切换主机不影响已经在跑的 job；远端后台输出在命令结束后一次性写入，运行期间读不到中间输出。
 - 远端不提供 spill 文件路径，截断只提示 `earlier output was dropped on the execution host`。
 - **WSL 模式 + 远端主机**：WSL 的 `bash` 由 `dsh-wsl-shift` 提供且未声明 `host: 'bound'`，选中远端主机会 `HOST_UNSUPPORTED`；在此之前请切回 `local`，或换用 Git Bash / PowerShell 模式。
+
+## 工具注册健康检查（2026-12-30）
+
+- 判断 `bash` / `pwsh` 是否仍挂在该 Agent 上，**必须**用 `tools.registered(name, agent)`（旧 DSH 无此方法时才退回 `tools.get(name, agent)`），统一通过 `isToolRegistered` / `visibleTool`。
+- **禁止**只用 `tools.get(name, agent)` 做健康检查：0.3.0 的 `get()` 查该 scope 选中的 root registry，PTC/program root 只暴露 `run_code`，会把已注册的 `bash` 误判为缺失 → `applyAgent` 每轮 `tools/change` 都重挂 → 注册又触发 `tools/change` 的自激循环（每 50ms 新建隔离 shell/工具/effect，宿主 old space 堆到数 GB、CPU 吃满）。
+- `registered()` 抛 `ToolCompositionError`（`INVALID_TOOL_COMPOSITION`）表示同名冲突，必须按「存在」处理，交给 `registerOwnTool` 诊断；其余异常才按不可见。
+- 回归测试：`node tools/test-visible-tool.mjs`（或 `npm test`），覆盖 native root、PTC root、restrict 隐藏、旧版回退、冲突异常按存在、其余异常按不可见处理。

@@ -30,6 +30,35 @@ DeepSeek Harness 的 Windows 终端插件：在输入框「完全权限」右侧
 
 因此不会再出现替换宿主 shell 导致的启动竞态，`sessionController` 也不会再不可用。
 
+### 2026-12-30 修复：PTC 会话无限重挂导致宿主内存堆积、CPU 占满
+
+DSH 0.3.0-rc.2 里 `ctx.tools.get(name, agent)` 查的是该 Agent 当前选中的 root registry：
+PTC/program root 只暴露程序入口 `run_code`，**即使 `bash` 已注册也返回 `undefined`**。
+插件旧版拿 `get('bash', agent)` 当健康检查；一旦进程里存在走 PTC root 的 Agent，
+`healthy()` 永远为假，每次 `tools/change` 都 `unmountBash` → 重新 `createBashTool` /
+`isolate('shell')` / `register` / `restrict` / `systemPrompt.section`，注册又触发
+`tools/change`，每 50ms 一轮无限自激：
+
+- v8 CPU profile：约 **88%** 样本落在 `mountOurBash → registerOwnTool → visibleTool →
+  ctx.get('tools').get → cordis locate()`；宿主持续吃满约 1 个核；
+- 12 小时不重启：宿主 old space 涨到约 **2.68GB 常驻**（强制 GC 只回收约 60MB），
+  `session/list` TTFB 从 30–70ms 恶化到约 190ms 并继续变慢。
+
+修复：`isToolRegistered(tools, name, agent)` 优先用 `tools.registered(name, agent)`
+（直接查该 scope 的注册并尊重 `restrict`，不经过 root）；没有 `registered` 的旧版才退回 `get`。
+热重载后同一宿主 CPU 采样 **99.7% idle**、`session/list` 回到约 29ms、注册表稳定 8 个会话；
+`node tools/test-visible-tool.mjs` 覆盖 native root、PTC root、restrict 隐藏、旧版回退与异常。
+已被旧循环持有、GC 无法回收的堆需要重启一次桌面端释放；修复后的插件不会再自激增长。
+
+补充边界（2.3.2）：
+
+- `registered()` 抛 `ToolCompositionError`（`INVALID_TOOL_COMPOSITION`，同名定义不止一份或包含成环）时，
+  `isToolRegistered` 按**存在**返回——注册不但存在而且已冲突，按缺失处理会让健康检查不断重挂、
+  再撞回同一冲突。其余异常（服务不可用、方法抛错）仍按不可见处理。
+- `everRestricted` 只在限制前确实能看到 `pwsh` 时才记为 true；`pwshAvailable` 记录挂载时 `pwsh` 是否真的存在。
+  0.3.0 的 `restrict({ deny })` 对不存在的名字也会成功，预设本来没有 `pwsh`（最小化预设）时不会因
+  「仍不可见」反复重挂或误报「无法撤销的限制」。
+
 ---
 
 ## 二、怎么用
@@ -87,7 +116,7 @@ DeepSeek Harness 的 Windows 终端插件：在输入框「完全权限」右侧
 `pwsh` 仍然必须从 Git Bash 模式的工具目录里消失，所以新版继续用 restrict 隐藏它，但加了**两层可恢复性**：
 
 1. **进程级撤销登记表**：每次 `restrict` 都按 `sessionId` 记录 disposer 到 `globalThis`，插件换实例、Agent 重建后仍能撤销；
-2. **切回时自愈**：切到 PowerShell 时用 `ctx.tools.get('pwsh', agent)` 检查可见性（0.3.0 移除了 `tools.view`，而 `get` 两代都有），如果 `pwsh` 看不到、且本会话确实挂过 `deny: ['pwsh']`，就调用该会话登记过的所有 disposer，再检查一次。成功会写 warn 说明撤销了几条；仍失败则明确要求重启 DSH。
+2. **切回时自愈**：切到 PowerShell 时用 `visibleTool(agent, 'pwsh')` 检查可见性（内部优先 `ctx.tools.registered(name, agent)`，旧版回退 `get`；原因见上面的 2026-12-30 记录），如果 `pwsh` 看不到、且本会话确实挂过 `deny: ['pwsh']`，就调用该会话登记过的所有 disposer，再检查一次。成功会写 warn 说明撤销了几条；仍失败则明确要求重启 DSH。
 
 最终行为：
 
@@ -111,7 +140,7 @@ DeepSeek Harness 的 Windows 终端插件：在输入框「完全权限」右侧
 
 判读：
 
-- bash 会话的 `visible.pwsh === false` 是**正常**（已按要求隐藏），切回 PowerShell 后 `ctx.tools.get('pwsh', agent)` 会重新解析出它；
+- bash 会话的 `visible.pwsh === false` 是**正常**（已按要求隐藏），切回 PowerShell 后 `visibleTool(agent, 'pwsh')`（`tools.registered`，旧版回退 `get`）会重新解析出它；
 - 如果**切回 PowerShell 之后**仍是 `visible.pwsh === false`，说明有一条本插件撤销不了的限制，日志会给出明确提示，需完整重启 DSH。
 
 **（3）旧实例注册的 `bash` 会让“切走”失效。** `tools.register` 的 disposer 锚定在注册时的 `agent.ctx` 上：插件热重载换实例后，旧实例注册的 `bash` 工具仍然挂在 Agent 上，而新实例手里没有它的 disposer——于是模型工具目录里一直有 `bash`，切到 PowerShell 也删不掉。
@@ -119,7 +148,7 @@ DeepSeek Harness 的 Windows 终端插件：在输入框「完全权限」右侧
 现在把所有注册（bash 工具、system prompt section、隐藏 pwsh 的 restrict）按 `sessionId` 记进进程级注册表，并在两处做对账：
 
 - 挂载前先撤销该会话的遗留注册，避免重复注册；
-- 每次 `applyAgent` 检查 drift：模式已是 PowerShell 但 `ctx.tools.get('bash', agent)` 仍能看到 `bash`，就按会话撤销遗留注册并写 warn。
+- 每次 `applyAgent` 检查 drift：模式已是 PowerShell 但 `visibleTool(agent, 'bash')` 仍能看到 `bash`，就按会话撤销遗留注册并写 warn。
 
 因此“切到 PowerShell 但工具目录里只有 bash”这类漂移会被自动清理。
 
@@ -221,7 +250,7 @@ D:\contribute\dsh-bash-env
 
 - Windows 10/11；
 - 已安装 [Git for Windows](https://gitforwindows.org/)；
-- DSH `>= 0.2.2-rc.5`（0.3.0-rc.2 上已验证；可见性判断统一走 `ctx.tools.get`，两代通用）。执行主机支持需要 `ctx.execHosts`（`@deepseek-ai/dsh-exec-host` 与 `tool-exec-host` 行）。
+- DSH `>= 0.2.2-rc.5`（0.3.0-rc.2 上已验证；可见性判断优先走 `ctx.tools.registered(name, agent)`，没有该方法的旧版回退 `ctx.tools.get`）。执行主机支持需要 `ctx.execHosts`（`@deepseek-ai/dsh-exec-host` 与 `tool-exec-host` 行）。
 
 ### bash.exe 探测顺序（没有硬编码任何机器路径）
 
@@ -470,7 +499,7 @@ WSL 选项**仅在 `dsh-wsl-shift` 就绪时出现**，标签带发行版名（�
 globalThis.__DSH_BASH_ENV__ = {
   api: 1,
   active: true,        // 停用/卸载时置 false，对象保留
-  version: '2.3.1',
+  version: '2.3.2',
   ownsTerminal: true,
   modes: ['pwsh', 'bash', 'wsl'],
 }
